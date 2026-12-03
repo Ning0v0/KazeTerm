@@ -3,6 +3,8 @@
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).
 pub const LAYER: u8 = 1;
 
+const _: () = assert!(LAYER > core_types::LAYER);
+
 #[cfg(test)]
 mod tests {
     use std::hint::black_box;

@@ -38,6 +38,26 @@ jobs:
         with:
           key: lint
 
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libx11-xcb-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libasound2-dev \
+            libvulkan-dev \
+            libvulkan1
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -97,12 +117,26 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # Placeholder: M0 Task 4 (gpui) will install Linux system libraries here, e.g.
-      # Vulkan (libvulkan-dev), Wayland (libwayland-dev), X11/xcb (libx11-xcb-dev, libxkbcommon-x11-dev),
-      # and fontconfig/freetype (libfontconfig-dev, libfreetype-dev).
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
-        run: echo "No Linux system packages required yet (gpui system libraries arrive in M0 Task 4)."
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libx11-xcb-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libasound2-dev \
+            libvulkan-dev \
+            libvulkan1
 
       - name: Build
         run: cargo build --workspace --locked --target ${{ matrix.target }}
@@ -124,6 +158,12 @@ jobs:
           fi
           ls -l "$bin"
           if command -v file >/dev/null 2>&1; then file "$bin"; fi
+
+      - name: Smoke test binary (headless)
+        if: ${{ matrix.run_tests }}
+        run: |
+          bin="target/${{ matrix.target }}/debug/${{ matrix.binary }}"
+          "$bin" --smoke-check
 
   ci-status:
     name: CI Status

@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
@@ -27,6 +27,7 @@ ui = { path = "crates/ui" }
 # External crates (pure Rust, no C toolchain). Add new ones here, then inherit with `workspace = true`.
 async-trait = "0.1.89"
 bytes = "1.11"
+gpui-kit = "0.12.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 thiserror = "2.0"
@@ -38,3 +39,14 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Keep GPU rendering, layout, and text shaping responsive in dev builds.
+# Proc-macro crates are intentionally excluded so compile times stay fast.
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+harfrust = { opt-level = 3 }
+resvg = { opt-level = 3 }
+taffy = { opt-level = 3 }

@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M0 in progress (Tasks 1–3 complete: workspace skeleton, core-types contracts, 6-target CI workflow)
+* **Current Stage**: M0 code-complete locally (awaiting remote 6-runner CI verification on push; ready for M1)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -10,7 +10,7 @@
 * [x] Initialize the Cargo Workspace with the 6 internal crates plus `apps/desktop` skeleton.
 * [x] Implement core shared types and the `SessionTransport` trait in `crates/core-types`.
 * [x] Create `.github/workflows/ci.yml` configuring the automated build and test matrix for all 6 targets (Windows x64/ARM64, macOS x64/ARM64, Linux x64/ARM64; pin an older glibc container or use `cargo-zigbuild` for Linux).
-* [ ] Create a minimal blank GPUI window verifying startup and HiDPI scaling across platforms.
+* [x] Create a minimal blank GPUI window verifying startup and HiDPI scaling across platforms.
 
 ## M1: High-Speed Local Terminal Engine MVP
 
@@ -113,3 +113,21 @@
 * Local verification: Ruby/Psych YAML structural check passed (`6` matrix targets, `3` jobs); `actionlint` was not installed locally (recommend running `actionlint` before first push); `bash scripts/ci/pure-rust-policy.sh` exited `0` (`25` unique crates scanned, plus negative regex self-test); `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (`20` tests) passed.
 * Pending remote verification: the M0 DoD criterion "CI successfully produces executable binaries for all 6 targets" remains unverified until the workflow runs on GitHub after a push.
 * Next task: M0 Task 4 — Create a minimal blank GPUI window verifying startup and HiDPI scaling across platforms.
+
+### 2026-12-03 — M0 Task 4: Minimal GPUI-Kit Desktop Window & Linux CI Deps
+* Housekeeping: confirmed via `git ls-files` that `validate_ci.rb` is not present in the repository (only lives in the agent scratch directory).
+* Unified GPUI stack & MSRV:
+  * Added `gpui-kit = "0.12.0"` (`gpui-pre v0.3.15`, `gpui-pre-platform v0.3.15`, `gpui-component v0.12.0`, `gpui-kit-assets v0.12.0`) to root `[workspace.dependencies]` and inherited it solely in `crates/ui/Cargo.toml` (strict DAG isolation verified across `core-types`, `vault`, `protocol`, `term-engine`, and `intelligence`).
+  * Bumped workspace `rust-version = "1.100"` (local toolchain upgraded to `rustc 1.100.1`) because `gpui-pre-macros =0.3.15` calls `str::trim_prefix` (`trim_prefix_suffix`, stabilized in Rust 1.100).
+  * Added `[profile.dev.package]` `opt-level = 3` overrides in root `Cargo.toml` for `gpui-pre`, `gpui-pre-platform`, `gpui-component`, `gpui-kit`, `harfrust` (replaces `rustybuzz` in 0.12), `resvg`, and `taffy`.
+  * Added compile-time DAG assertions (`const _: () = assert!(LAYER > ...);`) in Layer 1–3 skeleton `lib.rs` files to satisfy Cargo 1.100's new default `cargo::unused_dependencies` manifest lint cleanly with zero warnings.
+* UI & CLI API conventions (`crates/ui` + `apps/desktop`):
+  * `crates/ui/src/app.rs` (re-exported from `crates/ui/src/lib.rs`): `run_desktop_app()`, `KazeTermRootView`, `Quit` action (`gpui_kit::actions!(kazeterm, [Quit])`), `WINDOW_TITLE` (`"KazeTerm — Pure Rust SSH IDE"`), `DEFAULT_WINDOW_WIDTH` (`1200.0`), `DEFAULT_WINDOW_HEIGHT` (`800.0`), and `QUIT_KEYSTROKE` (`cmd-q` on macOS, `ctrl-q` on Windows/Linux).
+  * Window initialization uses `gpui_kit::application().with_assets(gpui_kit::assets::Assets)`, `gpui_kit::init(cx)`, `WindowBounds::centered(...)`, and `gpui_kit::open_window(...)`; `KazeTermRootView` renders live `window.scale_factor()`, logical/physical viewport dimensions, `OS / ARCH`, and an interactive `gpui_kit::component::button::Button` (`ButtonVariants::primary`) click counter.
+  * `apps/desktop/src/main.rs` supports `--smoke-check`, `--version`, and `-V` for headless CI execution (`KazeTerm 0.1.0`, exit `0`) while default invocation calls `ui::run_desktop_app()`. Workspace remains `unsafe_code = "deny"`.
+* CI & Pure-Rust policy updates:
+  * Updated `scripts/ci/pure-rust-policy.sh` (with user approval) to scan each of the 6 target triples individually instead of `--target all`, avoiding an impossible `linux (gpui-pre-linux) -> notify-rust -> windows (tauri-winrt-notification)` cfg intersection while keeping the strict forbidden regex unchanged.
+  * Updated `.github/workflows/ci.yml` to install Ubuntu 24.04 Linux GPUI system libraries (`pkg-config`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`, `libxcb-xkb-dev`, `libxcb-render0-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libx11-xcb-dev`, `libwayland-dev`, `libfontconfig1-dev`, `libfreetype-dev`, `libasound2-dev`, `libvulkan-dev`, `libvulkan1`) in both `lint-and-policy` and Linux `build-and-test` jobs, plus a headless `"$bin" --smoke-check` step when `matrix.run_tests == true`.
+* Local verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`23` unit tests passed), `cargo run -p desktop -- --smoke-check` and `--version`, `bash scripts/ci/pure-rust-policy.sh` (`2491` target-crate entries scanned across 6 targets, clean), Ruby/Psych YAML check (`ci.yml OK`), and `cargo tree` DAG isolation check.
+* Pending remote verification: M0 is code-complete locally; remote 6-runner CI verification will run on push.
+* Next task: M1 Task 1 — Wrap `alacritty_terminal::Term` and `FairMutex` in `crates/term-engine`.
