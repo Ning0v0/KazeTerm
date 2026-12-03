@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M0 code-complete locally (awaiting remote 6-runner CI verification on push; ready for M1)
+* **Current Stage**: M1 in progress (Task 1 complete: `term-engine` wrapper with `FairMutex`, selection, and snapshot API)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -14,7 +14,7 @@
 
 ## M1: High-Speed Local Terminal Engine MVP
 
-* [ ] Wrap `alacritty_terminal::Term` and `FairMutex` in `crates/term-engine`, implementing resize, scrollback buffer (50,000 lines default), and clipboard selection (including rectangular block selection).
+* [x] Wrap `alacritty_terminal::Term` and `FairMutex` in `crates/term-engine`, implementing resize, scrollback buffer (50,000 lines default), and clipboard selection (including rectangular block selection).
 * [ ] Implement `LocalPtyTransport` (using `portable-pty`) in `crates/protocol`.
 * [ ] Implement a custom GPUI `TerminalView` canvas in `crates/ui` with dirty-flag throttled redraw, glyph/font caching, CJK double-width, and Nerd Fonts alignment.
 * [ ] Write a high-throughput stress test dumping 100MB of randomized ANSI colorized text locally, measuring FPS and peak memory usage.
@@ -131,3 +131,15 @@
 * Local verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`23` unit tests passed), `cargo run -p desktop -- --smoke-check` and `--version`, `bash scripts/ci/pure-rust-policy.sh` (`2491` target-crate entries scanned across 6 targets, clean), Ruby/Psych YAML check (`ci.yml OK`), and `cargo tree` DAG isolation check.
 * Pending remote verification: M0 is code-complete locally; remote 6-runner CI verification will run on push.
 * Next task: M1 Task 1 — Wrap `alacritty_terminal::Term` and `FairMutex` in `crates/term-engine`.
+
+### 2026-12-03 — M1 Task 1: Thread-Safe Terminal Engine (`crates/term-engine`)
+* Dependencies & dev profile: added `alacritty_terminal = "0.26.0"` (`vte v0.15.0`) and `parking_lot = "0.12.5"` to root `[workspace.dependencies]` and inherited them only in `crates/term-engine/Cargo.toml` (plus `core-types`). Added `alacritty_terminal` and `vte` (`opt-level = 3`) to `[profile.dev.package]`.
+* Layer 1 isolation & policy: verified `bash scripts/ci/pure-rust-policy.sh` passed across all 6 targets (`2529` target-crate entries scanned, clean) and `cargo tree -p term-engine -e normal` contains zero `gpui*`, `tokio`, `russh`, `redb`, or `portable-pty`.
+* Public API summary (`crates/term-engine`, re-exported at crate root):
+  * `config`: `DEFAULT_SCROLLBACK_LINES` (`50_000`), `TerminalConfig` (`new`, `with_scrollback`, `scrolling_history`, `semantic_escape_chars`, `kitty_keyboard`).
+  * `engine`: `TerminalEngine` wrapping `alacritty_terminal::Term<EngineEventProxy>` in `parking_lot::FairMutex` and `vte::ansi::Processor` in `parking_lot::Mutex` (strict lock ordering `parser -> term`; feeds large inputs in 64 KiB chunks so high-throughput bursts cannot starve UI frames). Exposes `feed_bytes`, `resize`, `size`, `scroll_display(ScrollDelta)`, `scroll_to_bottom`, `display_offset`, `history_size`, `start_selection(row, col, SelectionKind, CellSide)`, `update_selection`, `clear_selection`, `selected_text`, lock-free `is_dirty`, `take_dirty`, `generation`, `drain_pty_writes`, `drain_events`, and `snapshot`.
+  * `events`: `ClipboardTarget`, `TerminalOutputEvent` (`TitleChanged`, `TitleReset`, `Bell`, `ClipboardStore`, `Exit`) plus PTY query write-back queue (`Event::PtyWrite` for DSR `\x1b[6n` replies).
+  * `snapshot`: UI-agnostic `TerminalSnapshot` (`cols`, `rows`, `display_offset`, `history_size`, `cursor: CursorState`, `selection: Option<SelectionBounds>`, `alt_screen`, `bracketed_paste`, `app_cursor_mode`, `generation`, `lines: Vec<Vec<SnapshotCell>>`, `cell()`, `line_text()`), `SnapshotCell`, `CellFlags` (pure-Rust bitflags including `WIDE_CHAR` / `WIDE_CHAR_SPACER` / underline variants), `TerminalColor` (`Named` / `Indexed` / `Rgb`), `TerminalNamedColor`, `CursorShape`, `GridPoint`, and `SelectionBounds::contains_viewport_cell`.
+* Edge case noted: `alacritty_terminal::term::point_to_viewport` checks `>= 0` but not `< screen_lines`; `TerminalEngine::snapshot()` explicitly bounds-checks `vp.line < rows && vp.column.0 < cols` so scrolled-off cursors accurately report `visible = false`.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (`29` tests total: `7` in `term-engine` covering TrueColor/SGR/CUP, split-UTF-8 CJK wide cells, scrollback navigation, normal & rectangular block selection, DSR write-back & output events, resize & dirty-flag coalescing, plus DAG layer check).
+* Next task: M1 Task 2 — Implement `LocalPtyTransport` (using `portable-pty`) in `crates/protocol`.
