@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M1 complete (all M0–M1 tasks verified locally; ready for M2)
+* **Current Stage**: M2 in progress (Task 1 complete: encrypted `redb` vault with Argon2id + AES-256-GCM)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -21,7 +21,7 @@
 
 ## M2: Pure-Rust SSH2, Multiplexing, ProxyJump & Encrypted Vault
 
-* [ ] Implement `redb` storage and `argon2` + `aes-gcm` encryption in `crates/vault`, supporting master password initialization, verification, rotation, and secure key/password access (with `zeroize` throughout).
+* [x] Implement `redb` storage and `argon2` + `aes-gcm` encryption in `crates/vault`, supporting master password initialization, verification, rotation, and secure key/password access (with `zeroize` throughout).
 * [ ] Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer.
 * [ ] Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.
 * [ ] Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
@@ -187,3 +187,15 @@
   * Optimization check: all budgets cleared comfortably on the existing `FairMutex` + 64 KiB feed-chunk + `coalesce_row_backgrounds` pipeline; no extra hot-path rewrite needed.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`40` non-ignored tests passed across workspace unit + integration suites; `1` explicit `#[ignore]` 100 MiB test), `bash scripts/ci/pure-rust-policy.sh`, and `cargo run -p desktop -- --smoke-check`.
 * Next task: M2 Task 1 — Implement `redb` storage and `argon2` + `aes-gcm` encryption in `crates/vault` (with `zeroize` throughout).
+
+### 2026-12-03 — M2 Task 1: Encrypted Vault (`redb` + `argon2` + `aes-gcm`)
+* Dependencies & Layer 1 isolation: added `redb = "5.0.1"`, `argon2 = { version = "0.6.0", features = ["zeroize"] }`, `aes-gcm = { version = "0.11.1", features = ["zeroize"] }`, `getrandom = "0.4.3"`, and `tempfile = "3.27.0"` (dev) to root `[workspace.dependencies]` and inherited them only in `crates/vault/Cargo.toml` (with `core-types`, `parking_lot`, `serde`, `serde_json`, `uuid`, `zeroize`). Confirmed `bash scripts/ci/pure-rust-policy.sh` passed across all 6 targets (`2687` target-crate entries scanned, clean) and `cargo tree -p vault -e normal` contains zero `tokio`, `russh`, `term-engine`, `intelligence`, `gpui*`, or C-sys crates.
+* Cryptographic design (`crates/vault/src/crypto.rs`):
+  * Two-tier KEK + DEK key hierarchy: random 256-bit DEK wrapped by an Argon2id (`Version::V0x13`, 16-byte random salt) KEK via `Aes256Gcm` with fresh 96-bit nonces and `DEK_WRAP_AAD = b"kazeterm-vault-dek-v1"`.
+  * `KdfParams`: `KdfParams::production()` (OWASP-aligned `65_536 KiB` = 64 MiB, `t=3`, `p=4`) as `Default`, plus `KdfParams::for_testing()` (`1_024 KiB`, `t=1`, `p=1`).
+  * Each secret entry encrypts with the active DEK, a fresh random 96-bit nonce, and AAD bound to `id.as_bytes()` (`Uuid`) to prevent cross-entry ciphertext substitution. All intermediate keys and plaintext buffers are wrapped in `zeroize::Zeroizing`.
+* Public API summary (`crates/vault`, re-exported at crate root):
+  * `KdfParams` (`production`, `for_testing`, `to_argon2_params`), `VaultStatus` (`Uninitialized`, `Locked`, `Unlocked`), and thread-safe (`Send + Sync`, redacted `Debug`) `VaultStore`:
+    * `open(path)`, `open_with_kdf(path, kdf)` (pre-creates new Unix files with `0o600` permissions before `redb::Database::create`), `status()`, `initialize(&SecretString)`, `unlock(&SecretString)`, `lock()`, `change_master_password(&current, &new)` (atomic header re-wrap), `put_secret(id, &SecretString)`, `get_secret(id)`, `delete_secret(id)`, `list_secret_ids()`.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`44` non-ignored tests passed across workspace, including `5` in `vault` covering lifecycle/lock/unlock/`0o600`/`Debug` redaction, persistence across drop & reopen, master password rotation, and ciphertext/nonce/cross-entry-AAD tamper detection; `1` explicit `#[ignore]` 100 MiB test), and `bash scripts/ci/pure-rust-policy.sh`.
+* Next task: M2 Task 2 — Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer in `crates/vault`.
