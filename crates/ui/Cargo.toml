@@ -15,5 +15,8 @@ intelligence.workspace = true
 gpui-kit.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+memory-stats.workspace = true
+
 [lints]
 workspace = true

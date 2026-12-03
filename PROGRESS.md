@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M1 in progress (Tasks 1–3 complete: `term-engine`, `LocalPtyTransport`, GPU `TerminalView`)
+* **Current Stage**: M1 complete (all M0–M1 tasks verified locally; ready for M2)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -17,7 +17,7 @@
 * [x] Wrap `alacritty_terminal::Term` and `FairMutex` in `crates/term-engine`, implementing resize, scrollback buffer (50,000 lines default), and clipboard selection (including rectangular block selection).
 * [x] Implement `LocalPtyTransport` (using `portable-pty`) in `crates/protocol`.
 * [x] Implement a custom GPUI `TerminalView` canvas in `crates/ui` with dirty-flag throttled redraw, glyph/font caching, CJK double-width, and Nerd Fonts alignment.
-* [ ] Write a high-throughput stress test dumping 100MB of randomized ANSI colorized text locally, measuring FPS and peak memory usage.
+* [x] Write a high-throughput stress test dumping 100MB of randomized ANSI colorized text locally, measuring FPS and peak memory usage.
 
 ## M2: Pure-Rust SSH2, Multiplexing, ProxyJump & Encrypted Vault
 
@@ -170,3 +170,20 @@
 * GPUI Kit 0.12 API note: `ScrollWheelEvent` / `on_scroll_wheel` were deprecated in `gpui-pre 0.3.15` in favor of `ScrollEvent` / `on_scroll`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`38` unit tests total: `9` in `ui` covering palette resolution, row quad coalescing, keystroke/paste encoding, and headless `LocalPtyTransport` -> `spawn_session_pump` -> `TerminalEngine` snapshot + `take_dirty()` verification), `cargo run -p desktop -- --smoke-check`, `bash scripts/ci/pure-rust-policy.sh`, and Layer 3 DAG isolation check.
 * Next task: M1 Task 4 — Write a 100MB ANSI throughput stress test measuring FPS and peak memory usage.
+
+### 2026-12-03 — M1 Task 4: 100 MiB ANSI Stress Benchmark, Ctrl+C Test & M1 Closure
+* Dependencies & policy: added `memory-stats = "1.2.0"` (`MIT OR Apache-2.0`) to root `[workspace.dependencies]` and ONLY under `[dev-dependencies]` in `crates/ui/Cargo.toml`. Confirmed `bash scripts/ci/pure-rust-policy.sh` passed across all 6 targets (`2585` target-crate entries scanned, clean).
+* Benchmark & integration tests added:
+  * `crates/ui/examples/throughput_stress.rs`: deterministic 100 MiB (configurable `--mb`, `--chunk-kib`, `--cols`, `--rows`) ANSI 24-bit TrueColor + 256-color + CJK UTF-8 stress harness running a concurrent 8ms (~120Hz) UI pacing thread (`take_dirty()` -> `snapshot()` -> `coalesce_row_backgrounds()` + `effective_colors()`), measuring throughput, snapshot/frame latency percentiles, RSS via `memory-stats`, and `DEFAULT_SCROLLBACK_LINES` enforcement.
+  * `crates/ui/tests/throughput_and_interrupt.rs`: CI-safe `concurrent_4mb_throughput_scrollback_cap_and_frame_pacing`, real-PTY `ctrl_c_interrupts_streaming_pty_promptly` (sends `\x03` while streaming through `LocalPtyTransport` + `spawn_session_pump`, asserting prompt interrupt within 2s), and `#[ignore]`d `stress_100mb_ansi_throughput_and_scrollback_cap`.
+* Real `--release` 100 MiB benchmark results (`cargo run --release -p ui --example throughput_stress -- --mb 100`):
+  * Host: `macos / aarch64` (`release`), Viewport: `120x40` (`32 KiB` chunks).
+  * Throughput: `100.0 MiB` in `0.535 s` = **`186.75 MiB/s`** (budget: `>= 50 MiB/s`).
+  * UI Pacing: `66` dirty frames rendered (**`123.3 FPS` effective**).
+  * Snapshot Lock latency: `mean=0.141 ms | P95=0.318 ms | P99=0.417 ms | max=0.690 ms`.
+  * UI Frame Prep latency: `mean=0.211 ms | P95=0.386 ms | P99=0.487 ms | max=0.764 ms` (budget: `< 8 ms`).
+  * Memory RSS (`memory-stats`): `baseline=12.88 MiB | peak=172.78 MiB | post=172.77 MiB`.
+  * Scrollback cap: `50000 / 50000` lines strictly enforced.
+  * Optimization check: all budgets cleared comfortably on the existing `FairMutex` + 64 KiB feed-chunk + `coalesce_row_backgrounds` pipeline; no extra hot-path rewrite needed.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`40` non-ignored tests passed across workspace unit + integration suites; `1` explicit `#[ignore]` 100 MiB test), `bash scripts/ci/pure-rust-policy.sh`, and `cargo run -p desktop -- --smoke-check`.
+* Next task: M2 Task 1 — Implement `redb` storage and `argon2` + `aes-gcm` encryption in `crates/vault` (with `zeroize` throughout).

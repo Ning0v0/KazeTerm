@@ -29,6 +29,7 @@ alacritty_terminal = "0.26.0"
 async-trait = "0.1.89"
 bytes = "1.11"
 gpui-kit = "0.12.0"
+memory-stats = "1.2.0"
 parking_lot = "0.12.5"
 portable-pty = "0.9.0"
 serde = { version = "1.0.228", features = ["derive"] }
