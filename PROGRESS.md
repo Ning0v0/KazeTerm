@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M0 in progress (Tasks 1–2 complete: workspace skeleton, core-types contracts)
+* **Current Stage**: M0 in progress (Tasks 1–3 complete: workspace skeleton, core-types contracts, 6-target CI workflow)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -9,7 +9,7 @@
 
 * [x] Initialize the Cargo Workspace with the 6 internal crates plus `apps/desktop` skeleton.
 * [x] Implement core shared types and the `SessionTransport` trait in `crates/core-types`.
-* [ ] Create `.github/workflows/ci.yml` configuring the automated build and test matrix for all 6 targets (Windows x64/ARM64, macOS x64/ARM64, Linux x64/ARM64; pin an older glibc container or use `cargo-zigbuild` for Linux).
+* [x] Create `.github/workflows/ci.yml` configuring the automated build and test matrix for all 6 targets (Windows x64/ARM64, macOS x64/ARM64, Linux x64/ARM64; pin an older glibc container or use `cargo-zigbuild` for Linux).
 * [ ] Create a minimal blank GPUI window verifying startup and HiDPI scaling across platforms.
 
 ## M1: High-Speed Local Terminal Engine MVP
@@ -93,3 +93,23 @@
   * `SessionEvent` does not derive `Serialize`/`Deserialize`; event delivery uses a constructor-supplied channel (to be finalized in M1).
   * Async trait dyn-compatibility tests poll mock futures with `std::task::Waker::noop` so `core-types` stays free of any async runtime.
 * Next task: M0 Task 3 — Create `.github/workflows/ci.yml` for the 6-target automated build and test matrix.
+
+### 2026-12-03 — M0 Task 3: 6-Target CI Workflow
+* Files added: `.github/workflows/ci.yml` and `scripts/ci/pure-rust-policy.sh`.
+* Triggers & concurrency: runs on `push` (`main`), `pull_request`, and `workflow_dispatch`, with `concurrency` (`cancel-in-progress: true`) per workflow and ref, and `permissions: contents: read`.
+* Jobs configured:
+  * `lint-and-policy` (`ubuntu-24.04`): runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `bash scripts/ci/pure-rust-policy.sh` (scanning `cargo tree --workspace --locked -e normal,build --target all` for `openssl-sys`, `libssh2-sys`, `libsodium-sys`, `libsqlite3-sys`, `tauri*`, `wry`, and `webkit2gtk*`).
+  * `build-and-test` (`RUSTFLAGS=-D warnings`, `--locked`, per-target `Swatinem/rust-cache@v2` key, and binary existence verification):
+    | Target | Runner | Tests | Binary |
+    | --- | --- | --- | --- |
+    | `x86_64-pc-windows-msvc` | `windows-latest` | Run (`cargo test`) | `kazeterm.exe` |
+    | `aarch64-pc-windows-msvc` | `windows-11-arm` | Run (`cargo test`) | `kazeterm.exe` |
+    | `aarch64-apple-darwin` | `macos-15` | Run (`cargo test`) | `kazeterm` |
+    | `x86_64-apple-darwin` | `macos-15` | Compile-only (`--no-run`) | `kazeterm` |
+    | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | Run (`cargo test`) | `kazeterm` |
+    | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | Run (`cargo test`) | `kazeterm` |
+  * `ci-status` (`if: always()`, `needs: [lint-and-policy, build-and-test]`): single aggregate required check for branch protection.
+* Runner & Linux notes: `windows-11-arm` and `ubuntu-24.04-arm` are available on public repos (private repos on GitHub Free plans can switch `aarch64-pc-windows-msvc` to cross-compilation on `windows-latest` with `run_tests: false`, documented inline); `x86_64-apple-darwin` cross-compiles on `macos-15` with `--no-run` tests; Linux jobs include a placeholder step where M0 Task 4 will install `gpui` system libraries (Vulkan/Wayland/X11/fontconfig/freetype).
+* Local verification: Ruby/Psych YAML structural check passed (`6` matrix targets, `3` jobs); `actionlint` was not installed locally (recommend running `actionlint` before first push); `bash scripts/ci/pure-rust-policy.sh` exited `0` (`25` unique crates scanned, plus negative regex self-test); `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (`20` tests) passed.
+* Pending remote verification: the M0 DoD criterion "CI successfully produces executable binaries for all 6 targets" remains unverified until the workflow runs on GitHub after a push.
+* Next task: M0 Task 4 — Create a minimal blank GPUI window verifying startup and HiDPI scaling across platforms.

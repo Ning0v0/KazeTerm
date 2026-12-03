@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint-and-policy:
+    name: Lint & Pure-Rust Policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Pure-Rust policy gate (no C-sys / WebView crates)
+        run: bash scripts/ci/pure-rust-policy.sh
+
+  build-and-test:
+    name: Build & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            run_tests: true
+            binary: kazeterm.exe
+          # Native Windows ARM64 runner. Private repos on GitHub Free plans without ARM runners
+          # can switch this entry to `os: windows-latest` with `run_tests: false` (cross-compile only).
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            run_tests: true
+            binary: kazeterm.exe
+          - target: aarch64-apple-darwin
+            os: macos-15
+            run_tests: true
+            binary: kazeterm
+          # Cross-compiled from the Apple Silicon runner (target installed via rustup); tests compile but do not run.
+          - target: x86_64-apple-darwin
+            os: macos-15
+            run_tests: false
+            binary: kazeterm
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            run_tests: true
+            binary: kazeterm
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            run_tests: true
+            binary: kazeterm
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # Placeholder: M0 Task 4 (gpui) will install Linux system libraries here, e.g.
+      # Vulkan (libvulkan-dev), Wayland (libwayland-dev), X11/xcb (libx11-xcb-dev, libxkbcommon-x11-dev),
+      # and fontconfig/freetype (libfontconfig-dev, libfreetype-dev).
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: echo "No Linux system packages required yet (gpui system libraries arrive in M0 Task 4)."
+
+      - name: Build
+        run: cargo build --workspace --locked --target ${{ matrix.target }}
+
+      - name: Test
+        if: ${{ matrix.run_tests }}
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Compile tests only (cross-compiled target)
+        if: ${{ !matrix.run_tests }}
+        run: cargo test --workspace --locked --no-run --target ${{ matrix.target }}
+
+      - name: Verify binary artifact
+        run: |
+          bin="target/${{ matrix.target }}/debug/${{ matrix.binary }}"
+          if [ ! -f "$bin" ]; then
+            echo "::error::Expected binary not found: $bin"
+            exit 1
+          fi
+          ls -l "$bin"
+          if command -v file >/dev/null 2>&1; then file "$bin"; fi
+
+  ci-status:
+    name: CI Status
+    if: always()
+    needs: [lint-and-policy, build-and-test]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Aggregate required job results
+        env:
+          LINT_RESULT: ${{ needs.lint-and-policy.result }}
+          BUILD_RESULT: ${{ needs.build-and-test.result }}
+        run: |
+          echo "lint-and-policy: $LINT_RESULT"
+          echo "build-and-test:  $BUILD_RESULT"
+          if [ "$LINT_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error::One or more required CI jobs did not succeed."
+            exit 1
+          fi
+          echo "All required CI jobs succeeded."
