@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M0 in progress (Task 1 complete: Cargo workspace skeleton)
+* **Current Stage**: M0 in progress (Tasks 1–2 complete: workspace skeleton, core-types contracts)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -8,7 +8,7 @@
 ## M0: Workspace Skeleton & 6-Target CI Pipeline
 
 * [x] Initialize the Cargo Workspace with the 6 internal crates plus `apps/desktop` skeleton.
-* [ ] Implement core shared types and the `SessionTransport` trait in `crates/core-types`.
+* [x] Implement core shared types and the `SessionTransport` trait in `crates/core-types`.
 * [ ] Create `.github/workflows/ci.yml` configuring the automated build and test matrix for all 6 targets (Windows x64/ARM64, macOS x64/ARM64, Linux x64/ARM64; pin an older glibc container or use `cargo-zigbuild` for Linux).
 * [ ] Create a minimal blank GPUI window verifying startup and HiDPI scaling across platforms.
 
@@ -74,3 +74,22 @@
 * DAG enforcement & toolchain: each library crate exposes `pub const LAYER: u8` (`0`..`3`) with unit tests verifying dependency layering; workspace uses `edition = "2024"`, `resolver = "3"`, and `rust-version = "1.85"`.
 * Deferred external dependencies: no external crates are pinned yet; `gpui` / `gpui-component` version and source (crates.io `0.2.x` vs. Zed git) must be chosen and verified across all 6 targets in M0 Task 4, while M0 Task 2 will add `bytes`, `uuid`, `async-trait`, `anyhow`, and `serde` to `[workspace.dependencies]`.
 * Next task: M0 Task 2 — Implement core shared types and the `SessionTransport` trait in `crates/core-types`.
+
+### 2026-12-03 — M0 Task 2: Core Types, Secrets & Transport Contracts
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (20 passing unit tests total: 15 in `core-types` + 5 layer tests in the remaining crates).
+* Layer 0 dependency purity: `cargo tree -p core-types -e normal` and `cargo tree -p core-types -e normal,build --target all` confirmed zero runtime/I/O/UI or C-sys crates (`CLEAN`). A one-time network `cargo fetch` was run to retrieve `zeroize_derive`.
+* Workspace dependencies added (resolved versions in `Cargo.lock`): `async-trait v0.1.92`, `bytes v1.12.2`, `serde v1.0.229` (`derive`), `serde_json v1.0.154` (dev), `thiserror v2.0.21`, `uuid v1.26.1` (`v4`, `serde`), `zeroize v1.9.2` (`derive`, `zeroize_derive v1.5.0`).
+* Public API summary (`crates/core-types`):
+  * `error`: `#[non_exhaustive]` `TransportError`, `VaultError`, `CoreError` plus `TransportResult<T>`, `VaultResult<T>`, `CoreResult<T>`.
+  * `secret`: `SecretString` (`Zeroize`, `ZeroizeOnDrop`, custom `Debug` printing `[REDACTED]`, no `Display`/`Serialize`/`PartialEq`).
+  * `session`: `SessionId` (`Uuid`), `new_session_id()`, `ProtocolKind`, `TerminalSize`, `ConnectionState`, `TabColor` (`PROD_RED`, `STAGING_YELLOW`, `DEV_GREEN`), `AuthMethod`, `PortForwardRule`, `SessionProfile`.
+  * `event`: `PromptMarkKind` (OSC 133 `A`..=`D`), `RemoteMetrics`, `SessionEvent`.
+  * `transport`: `FilePermissions`, `SftpFileType`, `SftpEntry`, `TransferProgress`, `SessionTransport`, `SftpClient`.
+  * `lib.rs`: re-exports all public items plus `async_trait::async_trait` and `bytes::Bytes`, keeping `LAYER = 0`.
+* Design notes & deviations from `PLAN.md` §4.2:
+  * Trait methods return typed `TransportResult<T>` instead of `anyhow::Result<T>`.
+  * Remote SFTP paths use POSIX `&str`/`String` rather than `PathBuf` (avoiding Windows separator mangling); `SessionEvent::CwdChanged(PathBuf)` remains unchanged.
+  * `SessionProfile` and `AuthMethod` contain no plaintext secrets (vault owns plaintext credentials keyed by `SessionId`).
+  * `SessionEvent` does not derive `Serialize`/`Deserialize`; event delivery uses a constructor-supplied channel (to be finalized in M1).
+  * Async trait dyn-compatibility tests poll mock futures with `std::task::Waker::noop` so `core-types` stays free of any async runtime.
+* Next task: M0 Task 3 — Create `.github/workflows/ci.yml` for the 6-target automated build and test matrix.

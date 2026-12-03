@@ -24,7 +24,14 @@ protocol = { path = "crates/protocol" }
 term-engine = { path = "crates/term-engine" }
 intelligence = { path = "crates/intelligence" }
 ui = { path = "crates/ui" }
-# External crates are added (pinned) by the task that first needs them.
+# External crates (pure Rust, no C toolchain). Add new ones here, then inherit with `workspace = true`.
+async-trait = "0.1.89"
+bytes = "1.11"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = "2.0"
+uuid = { version = "1.20", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

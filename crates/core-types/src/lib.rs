@@ -1,4 +1,27 @@
 //! [Layer 0] Shared data types, IDs, config, event enums, errors (zero I/O or UI deps).
+//!
+//! This crate must stay runtime-free: no tokio, russh, redb, gpui, or any C-backed crate.
+
+pub mod error;
+pub mod event;
+pub mod secret;
+pub mod session;
+pub mod transport;
+
+pub use error::{CoreError, CoreResult, TransportError, TransportResult, VaultError, VaultResult};
+pub use event::{PromptMarkKind, RemoteMetrics, SessionEvent};
+pub use secret::SecretString;
+pub use session::{
+    AuthMethod, ConnectionState, PortForwardRule, ProtocolKind, SessionId, SessionProfile,
+    TabColor, TerminalSize, new_session_id,
+};
+pub use transport::{
+    FilePermissions, SessionTransport, SftpClient, SftpEntry, SftpFileType, TransferProgress,
+};
+
+/// Re-exported so implementors use the exact macro / byte-buffer versions of this contract.
+pub use async_trait::async_trait;
+pub use bytes::Bytes;
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).
 pub const LAYER: u8 = 0;
