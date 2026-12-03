@@ -7184,6 +7184,7 @@ dependencies = [
  "intelligence",
  "protocol",
  "term-engine",
+ "tokio",
  "vault",
 ]
 

@@ -1,11 +1,16 @@
 //! [Layer 3] Depends on all crates: GPUI canvas, 5-zone Dock layout, panels, themes, and keybinding dispatch.
 
 pub mod app;
+pub mod terminal_input;
+pub mod terminal_palette;
+pub mod terminal_view;
 
 pub use app::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, KazeTermRootView, QUIT_KEYSTROKE, Quit,
     WINDOW_TITLE, run_desktop_app,
 };
+pub use terminal_palette::{BackgroundRun, TerminalPalette, coalesce_row_backgrounds};
+pub use terminal_view::{TerminalFontConfig, TerminalView, spawn_session_pump};
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).
 pub const LAYER: u8 = 3;

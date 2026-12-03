@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M1 in progress (Tasks 1–2 complete: `term-engine`, `LocalPtyTransport`)
+* **Current Stage**: M1 in progress (Tasks 1–3 complete: `term-engine`, `LocalPtyTransport`, GPU `TerminalView`)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -16,7 +16,7 @@
 
 * [x] Wrap `alacritty_terminal::Term` and `FairMutex` in `crates/term-engine`, implementing resize, scrollback buffer (50,000 lines default), and clipboard selection (including rectangular block selection).
 * [x] Implement `LocalPtyTransport` (using `portable-pty`) in `crates/protocol`.
-* [ ] Implement a custom GPUI `TerminalView` canvas in `crates/ui` with dirty-flag throttled redraw, glyph/font caching, CJK double-width, and Nerd Fonts alignment.
+* [x] Implement a custom GPUI `TerminalView` canvas in `crates/ui` with dirty-flag throttled redraw, glyph/font caching, CJK double-width, and Nerd Fonts alignment.
 * [ ] Write a high-throughput stress test dumping 100MB of randomized ANSI colorized text locally, measuring FPS and peak memory usage.
 
 ## M2: Pure-Rust SSH2, Multiplexing, ProxyJump & Encrypted Vault
@@ -156,3 +156,17 @@
   * Reader thread reaps the child via `child.wait()` (avoiding Unix zombies) and handles `ErrorKind::Interrupted` and Linux slave-close `EIO` cleanly before emitting `ConnectionState::Disconnected { reason }`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (`32` unit tests total: `4` in `protocol` verifying shell resolution, real PTY command output + `Connected`/`Disconnected` lifecycle, interactive `send_input` + `resize` + idempotent `close()`, `open_sftp`, and `exec_oneshot`, plus DAG layer check).
 * Next task: M1 Task 3 — Implement custom GPUI `TerminalView` canvas in `crates/ui` with dirty-flag throttled redraw, glyph/font caching, CJK double-width, and Nerd Fonts alignment.
+
+### 2026-12-03 — M1 Task 3: GPU `TerminalView` Canvas & Live Local Shell (`crates/ui`)
+* Dependencies & Layer 3 isolation: added `tokio.workspace = true` to `crates/ui/Cargo.toml` (no `portable-pty` or `alacritty_terminal` in `ui` or `desktop`; `core-types`, `vault`, `protocol`, `term-engine`, and `intelligence` remain free of `gpui-kit`). Verified `bash scripts/ci/pure-rust-policy.sh` passed across all 6 targets (`2585` target-crate entries scanned, clean).
+* New modules & public APIs (`crates/ui`, re-exported at crate root):
+  * `terminal_palette`: `TerminalPalette` (OneDark/WindTerm dark scheme mapping `Named`, 256-color `Indexed` 6×6×6 cube + grayscale ramp, and 24-bit `Rgb` to `Hsla`, handling `INVERSE`, `DIM`, `HIDDEN`, and selection highlight) and `coalesce_row_backgrounds()` (`BackgroundRun` horizontal quad coalescing).
+  * `terminal_input`: `encode_keystroke()` (Enter, Backspace, Tab/Shift+Tab, Escape, Arrows with `app_cursor_mode` + xterm CSI modifiers, Home/End, PageUp/PageDown/Insert/Delete, F1–F12, `Ctrl+A..Z` & control chords, `Alt+<char>`, printable UTF-8/CJK), `encode_paste()` (with bracketed-paste framing), `is_copy_shortcut()`, and `is_paste_shortcut()` (`Cmd+C/V` on macOS, `Ctrl+Shift+C/V` elsewhere).
+  * `terminal_view`: `TerminalFontConfig` (OS default monospace family `Menlo`/`Cascadia Mono`/`DejaVu Sans Mono` + `JetBrains Mono`, `Symbols Nerd Font Mono`, CJK, and Emoji fallback chain), `spawn_session_pump()` (Tokio pump feeding `SessionEvent::Output` into `TerminalEngine::feed_bytes` and flushing `drain_pty_writes()` back to `SessionTransport`), and `TerminalView` (`Focusable` + `Render`).
+* Rendering, alignment & frame-pacing details:
+  * Measures monospace `cell_width` from `'M'` advance and `cell_height` from `size_px * line_height_ratio`; places every cell strictly on `(origin.x + col * cell_width, origin.y + row * cell_height)` with `2.0 * cell_width` allocation for `WIDE_CHAR` and skipping `WIDE_CHAR_SPACER` cells; caches shaped `ShapedLine`s in a scale-aware bounded `GlyphCache` (4096 entries).
+  * Auto-resizes both `TerminalEngine` and `SessionTransport` on canvas dimension changes; runs an ~8ms (120Hz) foreground timer calling `cx.notify()` only when `engine.take_dirty()` is `true`; supports left-drag `Normal`/`Semantic`/`Lines`/`Block` (`Alt`-held) selection and scroll wheel navigation.
+  * Updated `KazeTermRootView` in `crates/ui/src/app.rs` to host a full-viewport live `TerminalView` backed by `LocalPtyTransport::spawn(LocalPtyConfig::default())` with a slim 28px top telemetry strip (`OS / ARCH`, HiDPI `scale_factor`, `cols×rows`, Quit hint), keeping `apps/desktop -- --smoke-check` headless.
+* GPUI Kit 0.12 API note: `ScrollWheelEvent` / `on_scroll_wheel` were deprecated in `gpui-pre 0.3.15` in favor of `ScrollEvent` / `on_scroll`.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`38` unit tests total: `9` in `ui` covering palette resolution, row quad coalescing, keystroke/paste encoding, and headless `LocalPtyTransport` -> `spawn_session_pump` -> `TerminalEngine` snapshot + `take_dirty()` verification), `cargo run -p desktop -- --smoke-check`, `bash scripts/ci/pure-rust-policy.sh`, and Layer 3 DAG isolation check.
+* Next task: M1 Task 4 — Write a 100MB ANSI throughput stress test measuring FPS and peak memory usage.

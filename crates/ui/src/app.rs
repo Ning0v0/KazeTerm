@@ -1,14 +1,16 @@
-//! Minimal GPUI desktop window bootstrap for M0 startup and HiDPI verification.
+//! GPUI desktop application bootstrap and root view hosting the live local terminal.
+
+use std::sync::Arc;
 
 use gpui_kit::{
-    App, AppContext, Context, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render,
-    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    component::{
-        ActiveTheme,
-        button::{Button, ButtonVariants},
-    },
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyBinding, ParentElement,
+    Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, component::ActiveTheme,
     div, px, size,
 };
+use protocol::{LocalPtyConfig, LocalPtyTransport};
+use term_engine::{TerminalConfig, TerminalEngine};
+
+use crate::terminal_view::TerminalView;
 
 /// Default window title for the desktop application.
 pub const WINDOW_TITLE: &str = "KazeTerm — Pure Rust SSH IDE";
@@ -27,121 +29,102 @@ pub const QUIT_KEYSTROKE: &str = "cmd-q";
 #[cfg(not(target_os = "macos"))]
 pub const QUIT_KEYSTROKE: &str = "ctrl-q";
 
-/// Human-readable quit shortcut label shown in the verification view.
+/// Human-readable quit shortcut label shown in the top strip.
 #[cfg(target_os = "macos")]
 const QUIT_HINT: &str = "Cmd+Q";
 
-/// Human-readable quit shortcut label shown in the verification view.
+/// Human-readable quit shortcut label shown in the top strip.
 #[cfg(not(target_os = "macos"))]
 const QUIT_HINT: &str = "Ctrl+Q";
 
 gpui_kit::actions!(kazeterm, [Quit]);
 
-/// Minimal root view verifying GPU rendering, HiDPI scaling, and pointer events.
+/// Root GPUI view hosting the slim top telemetry strip and full-viewport [`TerminalView`].
 pub struct KazeTermRootView {
-    click_count: u64,
+    terminal: Result<Entity<TerminalView>, String>,
 }
 
 impl KazeTermRootView {
-    pub fn new() -> Self {
-        Self { click_count: 0 }
-    }
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
+        let terminal = match LocalPtyTransport::spawn(LocalPtyConfig::default()) {
+            Ok((pty, events)) => {
+                let transport = Arc::new(pty);
+                let view = cx.new(|cx| TerminalView::new(engine, transport, events, cx));
+                let focus_handle = view.read(cx).focus_handle().clone();
+                window.focus(&focus_handle, cx);
+                Ok(view)
+            }
+            Err(err) => Err(format!("Failed to launch local shell: {err}")),
+        };
 
-    pub fn click_count(&self) -> u64 {
-        self.click_count
-    }
-}
-
-impl Default for KazeTermRootView {
-    fn default() -> Self {
-        Self::new()
+        Self { terminal }
     }
 }
 
 impl Render for KazeTermRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale_factor = window.scale_factor();
-        let viewport = window.viewport_size();
-        let logical_w = f32::from(viewport.width);
-        let logical_h = f32::from(viewport.height);
-        let physical_w = (logical_w * scale_factor).round() as u32;
-        let physical_h = (logical_h * scale_factor).round() as u32;
+        let grid_label = match &self.terminal {
+            Ok(view) => {
+                let (cols, rows) = view.read(cx).grid_size();
+                format!("{cols}×{rows}")
+            }
+            Err(_) => "error".to_owned(),
+        };
 
         let theme = cx.theme();
         let bg = theme.background;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let card_bg = theme.secondary;
+        let strip_bg = theme.secondary;
 
         let target_platform = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
-        let scale_text = format!("{scale_factor:.2}x");
-        let logical_text = format!("{logical_w:.0} × {logical_h:.0} px");
-        let physical_text = format!("{physical_w} × {physical_h} px");
-        let button_label = format!("Verify GPU Repaint (Clicks: {})", self.click_count);
+        let status_info = format!(
+            "{target_platform}  •  {scale_factor:.2}x HiDPI  •  {grid_label}  •  Quit: {QUIT_HINT}"
+        );
+
+        let body = match &self.terminal {
+            Ok(view) => div()
+                .flex_1()
+                .size_full()
+                .overflow_hidden()
+                .child(view.clone()),
+            Err(message) => div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .child(message.clone()),
+        };
 
         div()
             .id("kazeterm-root")
             .flex()
             .flex_col()
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap(px(20.0))
             .bg(bg)
             .text_color(fg)
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .h(px(28.0))
+                    .px(px(12.0))
                     .items_center()
-                    .gap(px(6.0))
-                    .child(div().text_xl().child(WINDOW_TITLE))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("M0 GPU & HiDPI Verification Window"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w(px(420.0))
-                    .p(px(16.0))
-                    .gap(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
+                    .justify_between()
+                    .bg(strip_bg)
+                    .border_b_1()
                     .border_color(border)
-                    .bg(card_bg)
-                    .child(metric_row("Scale Factor", scale_text, muted))
-                    .child(metric_row("Logical Viewport", logical_text, muted))
-                    .child(metric_row("Physical Backing", physical_text, muted))
-                    .child(metric_row("Platform (OS / ARCH)", target_platform, muted))
-                    .child(metric_row("Quit Shortcut", QUIT_HINT.to_owned(), muted)),
+                    .text_xs()
+                    .child("KazeTerm")
+                    .child(div().text_color(muted).child(status_info)),
             )
-            .child(
-                Button::new("verify-gpu-repaint")
-                    .primary()
-                    .label(button_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.click_count = this.click_count.saturating_add(1);
-                        cx.notify();
-                    })),
-            )
+            .child(body)
     }
-}
-
-fn metric_row(label: &'static str, value: String, muted: gpui_kit::Hsla) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .text_sm()
-        .child(div().text_color(muted).child(label))
-        .child(div().child(value))
 }
 
 /// Launch the GPUI desktop event loop and open the main centered HiDPI window.
@@ -168,21 +151,16 @@ pub fn run_desktop_app() {
                 ..Default::default()
             };
 
-            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| KazeTermRootView::new()))
-                .expect("failed to open KazeTerm desktop window");
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| KazeTermRootView::new(window, cx))
+            })
+            .expect("failed to open KazeTerm desktop window");
         });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn root_view_starts_at_zero_clicks() {
-        let view = KazeTermRootView::new();
-        assert_eq!(view.click_count(), 0);
-        assert_eq!(KazeTermRootView::default().click_count(), 0);
-    }
 
     #[test]
     fn window_defaults_are_valid() {

@@ -1,0 +1,720 @@
+//! GPU-accelerated GPUI `TerminalView` canvas wired to [`TerminalEngine`] and [`SessionTransport`].
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use core_types::{Bytes, ConnectionState, SessionEvent, SessionTransport, TerminalSize};
+use gpui_kit::{
+    App, BorderStyle, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontFallbacks,
+    FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, ScrollDelta as GpuiScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StrikethroughStyle, Styled, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div,
+    fill, outline, point, px, size,
+};
+use protocol::SessionEventReceiver;
+use term_engine::{
+    CellFlags, CellSide, CursorShape, ScrollDelta, SelectionKind, TerminalEngine, TerminalSnapshot,
+};
+
+use crate::{
+    terminal_input::{encode_keystroke, encode_paste, is_copy_shortcut, is_paste_shortcut},
+    terminal_palette::{TerminalPalette, coalesce_row_backgrounds},
+};
+
+const FRAME_PACING_INTERVAL: Duration = Duration::from_millis(8);
+const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+
+pub(crate) fn tokio_handle() -> tokio::runtime::Handle {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("kazeterm-io")
+                .build()
+                .expect("failed to initialize KazeTerm Tokio runtime")
+        })
+        .handle()
+        .clone()
+}
+
+/// Spawn the background Tokio loop feeding PTY/SSH output into [`TerminalEngine`]
+/// and flushing terminal query replies (e.g. DSR `\x1b[6n`) back to the transport.
+pub fn spawn_session_pump(
+    engine: Arc<TerminalEngine>,
+    transport: Arc<dyn SessionTransport>,
+    mut events: SessionEventReceiver,
+) -> tokio::task::JoinHandle<()> {
+    tokio_handle().spawn(async move {
+        while let Some(event) = events.recv().await {
+            match event {
+                SessionEvent::Output(bytes) => {
+                    engine.feed_bytes(&bytes);
+                    for reply in engine.drain_pty_writes() {
+                        let _ = transport.send_input(Bytes::from(reply)).await;
+                    }
+                }
+                SessionEvent::StateChanged(ConnectionState::Disconnected { .. }) => break,
+                SessionEvent::CwdChanged(_)
+                | SessionEvent::PromptMark { .. }
+                | SessionEvent::SysMetrics(_)
+                | SessionEvent::StateChanged(_) => {}
+            }
+        }
+    })
+}
+
+/// Monospace font configuration with Nerd Font and CJK fallback chain.
+#[derive(Debug, Clone)]
+pub struct TerminalFontConfig {
+    pub family: SharedString,
+    pub fallbacks: Vec<String>,
+    pub size_px: f32,
+    pub line_height_ratio: f32,
+}
+
+impl Default for TerminalFontConfig {
+    fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let family = SharedString::from("Menlo");
+        #[cfg(target_os = "windows")]
+        let family = SharedString::from("Cascadia Mono");
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let family = SharedString::from("DejaVu Sans Mono");
+
+        Self {
+            family,
+            fallbacks: vec![
+                "JetBrains Mono".to_owned(),
+                "Symbols Nerd Font Mono".to_owned(),
+                "PingFang SC".to_owned(),
+                "Hiragino Sans GB".to_owned(),
+                "Microsoft YaHei".to_owned(),
+                "Noto Sans CJK SC".to_owned(),
+                "Apple Color Emoji".to_owned(),
+                "Segoe UI Emoji".to_owned(),
+                "Noto Color Emoji".to_owned(),
+            ],
+            size_px: 14.0,
+            line_height_ratio: 1.35,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    ch: char,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    wavy: bool,
+    strikethrough: bool,
+    fg_bits: [u32; 4],
+}
+
+struct GlyphCache {
+    font_size_bits: u32,
+    scale_bits: u32,
+    entries: HashMap<GlyphKey, ShapedLine>,
+}
+
+impl GlyphCache {
+    fn new() -> Self {
+        Self {
+            font_size_bits: 0,
+            scale_bits: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn ensure_scale(&mut self, font_size: f32, scale_factor: f32) {
+        let f_bits = font_size.to_bits();
+        let s_bits = scale_factor.to_bits();
+        if self.font_size_bits != f_bits || self.scale_bits != s_bits {
+            self.entries.clear();
+            self.font_size_bits = f_bits;
+            self.scale_bits = s_bits;
+        }
+    }
+
+    fn get_or_shape(
+        &mut self,
+        ch: char,
+        flags: CellFlags,
+        fg: Hsla,
+        font_size: Pixels,
+        base_font: &Font,
+        window: &Window,
+    ) -> ShapedLine {
+        let key = GlyphKey {
+            ch,
+            bold: flags.is_bold(),
+            italic: flags.is_italic(),
+            underline: flags.has_any_underline(),
+            wavy: flags.contains(CellFlags::UNDERCURL),
+            strikethrough: flags.is_strikethrough(),
+            fg_bits: [
+                fg.h.to_bits(),
+                fg.s.to_bits(),
+                fg.l.to_bits(),
+                fg.a.to_bits(),
+            ],
+        };
+
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+
+        if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
+            self.entries.clear();
+        }
+
+        let mut font = base_font.clone();
+        if key.bold {
+            font.weight = FontWeight::BOLD;
+        }
+        if key.italic {
+            font.style = FontStyle::Italic;
+        }
+
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let run = TextRun {
+            len: text.len(),
+            font,
+            color: fg,
+            background_color: None,
+            underline: key.underline.then_some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(fg),
+                wavy: key.wavy,
+            }),
+            strikethrough: key.strikethrough.then_some(StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(fg),
+            }),
+        };
+
+        let shaped =
+            window
+                .text_system()
+                .shape_line(text.to_owned().into(), font_size, &[run], None);
+        self.entries.insert(key, shaped.clone());
+        shaped
+    }
+}
+
+struct TerminalPrepaintState {
+    snapshot: TerminalSnapshot,
+    cell_width: Pixels,
+    cell_height: Pixels,
+}
+
+/// GPU-accelerated GPUI terminal view rendering a [`TerminalEngine`] backed by [`SessionTransport`].
+pub struct TerminalView {
+    engine: Arc<TerminalEngine>,
+    transport: Arc<dyn SessionTransport>,
+    focus_handle: FocusHandle,
+    palette: TerminalPalette,
+    font_config: TerminalFontConfig,
+    base_font: Font,
+    glyph_cache: Rc<RefCell<GlyphCache>>,
+    bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    cell_metrics: Rc<Cell<(Pixels, Pixels)>>,
+    last_size: Rc<Cell<TerminalSize>>,
+    is_selecting: bool,
+    scroll_pixel_remainder: f32,
+    pump_task: tokio::task::JoinHandle<()>,
+    _pacing_task: Task<()>,
+}
+
+impl TerminalView {
+    /// Construct a new [`TerminalView`], launching both the PTY output pump and ~120Hz dirty-flag pacing timer.
+    pub fn new(
+        engine: Arc<TerminalEngine>,
+        transport: Arc<dyn SessionTransport>,
+        events: SessionEventReceiver,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pump_task = spawn_session_pump(Arc::clone(&engine), Arc::clone(&transport), events);
+        let pacing_engine = Arc::clone(&engine);
+        let pacing_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FRAME_PACING_INTERVAL).await;
+                if pacing_engine.take_dirty() {
+                    let keep_going = this.update(cx, |_, cx| cx.notify()).is_ok();
+                    if !keep_going {
+                        break;
+                    }
+                } else if this.upgrade().is_none() {
+                    break;
+                }
+            }
+        });
+
+        let font_config = TerminalFontConfig::default();
+        let base_font = Font {
+            family: font_config.family.clone(),
+            features: FontFeatures::default(),
+            fallbacks: Some(FontFallbacks::from_fonts(font_config.fallbacks.clone())),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        };
+
+        let (cols, rows) = engine.size();
+        let initial_size = TerminalSize::new(cols as u16, rows as u16);
+
+        Self {
+            engine,
+            transport,
+            focus_handle: cx.focus_handle(),
+            palette: TerminalPalette::default(),
+            font_config,
+            base_font,
+            glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
+            bounds_cell: Rc::new(Cell::new(Bounds::default())),
+            cell_metrics: Rc::new(Cell::new((px(8.0), px(18.0)))),
+            last_size: Rc::new(Cell::new(initial_size)),
+            is_selecting: false,
+            scroll_pixel_remainder: 0.0,
+            pump_task,
+            _pacing_task: pacing_task,
+        }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn grid_size(&self) -> (usize, usize) {
+        self.engine.size()
+    }
+
+    pub fn engine(&self) -> &Arc<TerminalEngine> {
+        &self.engine
+    }
+
+    fn send_bytes(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        tokio_handle().spawn(async move {
+            let _ = transport.send_input(Bytes::from(bytes)).await;
+        });
+    }
+
+    fn point_to_cell(&self, position: Point<Pixels>) -> (usize, usize, CellSide) {
+        let bounds = self.bounds_cell.get();
+        let (cell_w, cell_h) = self.cell_metrics.get();
+        let (cols, rows) = self.engine.size();
+
+        let cw = f32::from(cell_w).max(1.0);
+        let ch = f32::from(cell_h).max(1.0);
+        let rel_x = (f32::from(position.x) - f32::from(bounds.origin.x)).max(0.0);
+        let rel_y = (f32::from(position.y) - f32::from(bounds.origin.y)).max(0.0);
+
+        let col = ((rel_x / cw).floor() as usize).min(cols.saturating_sub(1));
+        let row = ((rel_y / ch).floor() as usize).min(rows.saturating_sub(1));
+        let frac_x = rel_x - (col as f32) * cw;
+        let side = if frac_x < cw * 0.5 {
+            CellSide::Left
+        } else {
+            CellSide::Right
+        };
+
+        (row, col, side)
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_copy_shortcut(&event.keystroke) {
+            if let Some(text) = self.engine.selected_text()
+                && !text.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return;
+        }
+
+        if is_paste_shortcut(&event.keystroke) {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+                && !text.is_empty()
+            {
+                let snap = self.engine.snapshot();
+                self.engine.scroll_to_bottom();
+                self.send_bytes(encode_paste(&text, snap.bracketed_paste));
+                cx.notify();
+            }
+            return;
+        }
+
+        let snap = self.engine.snapshot();
+        if let Some(bytes) = encode_keystroke(&event.keystroke, snap.app_cursor_mode) {
+            self.engine.scroll_to_bottom();
+            self.send_bytes(bytes);
+            cx.notify();
+        }
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let (row, col, side) = self.point_to_cell(event.position);
+        let kind = if event.modifiers.alt {
+            SelectionKind::Block
+        } else if event.click_count >= 3 {
+            SelectionKind::Lines
+        } else if event.click_count == 2 {
+            SelectionKind::Semantic
+        } else {
+            SelectionKind::Normal
+        };
+
+        self.is_selecting = true;
+        self.engine.start_selection(row, col, kind, side);
+        cx.notify();
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let (row, col, side) = self.point_to_cell(event.position);
+        self.engine.update_selection(row, col, side);
+        cx.notify();
+    }
+
+    fn handle_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = false;
+    }
+
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, cell_h) = self.cell_metrics.get();
+        let ch = f32::from(cell_h).max(1.0);
+
+        let lines_delta = match event.delta {
+            GpuiScrollDelta::Lines(delta) => delta.y.round() as i32,
+            GpuiScrollDelta::Pixels(delta) => {
+                let total = self.scroll_pixel_remainder + f32::from(delta.y);
+                let lines = (total / ch).trunc() as i32;
+                self.scroll_pixel_remainder = total - (lines as f32) * ch;
+                lines
+            }
+        };
+
+        if lines_delta != 0 {
+            self.engine.scroll_display(ScrollDelta::Lines(lines_delta));
+            cx.notify();
+        }
+    }
+}
+
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        self.pump_task.abort();
+        let transport = Arc::clone(&self.transport);
+        tokio_handle().spawn(async move {
+            let _ = transport.close().await;
+        });
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let engine = Arc::clone(&self.engine);
+        let transport = Arc::clone(&self.transport);
+        let palette = self.palette.clone();
+        let prepaint_palette = palette.clone();
+        let font_size_px = self.font_config.size_px;
+        let line_height_ratio = self.font_config.line_height_ratio;
+        let base_font = self.base_font.clone();
+        let prepaint_base_font = base_font.clone();
+        let glyph_cache = Rc::clone(&self.glyph_cache);
+        let prepaint_glyph_cache = Rc::clone(&glyph_cache);
+        let bounds_cell = Rc::clone(&self.bounds_cell);
+        let cell_metrics = Rc::clone(&self.cell_metrics);
+        let last_size = Rc::clone(&self.last_size);
+
+        div()
+            .id("terminal-view")
+            .size_full()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .child(
+                canvas(
+                    move |bounds, window, _cx| {
+                        let font_size = px(font_size_px);
+                        let probe_run = TextRun {
+                            len: 1,
+                            font: prepaint_base_font,
+                            color: prepaint_palette.foreground,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let probe = window.text_system().shape_line(
+                            "M".into(),
+                            font_size,
+                            &[probe_run],
+                            None,
+                        );
+                        let cell_width = probe.width.max(px(1.0));
+                        let cell_height = px((font_size_px * line_height_ratio).ceil().max(1.0));
+
+                        bounds_cell.set(bounds);
+                        cell_metrics.set((cell_width, cell_height));
+
+                        let cw = f32::from(cell_width).max(1.0);
+                        let ch = f32::from(cell_height).max(1.0);
+                        let cols = ((f32::from(bounds.size.width) / cw).floor() as u16).max(2);
+                        let rows = ((f32::from(bounds.size.height) / ch).floor() as u16).max(1);
+                        let new_size = TerminalSize {
+                            cols,
+                            rows,
+                            cell_width: cw.round() as u16,
+                            cell_height: ch.round() as u16,
+                        };
+
+                        if new_size != last_size.get() {
+                            last_size.set(new_size);
+                            engine.resize(new_size);
+                            let transport = Arc::clone(&transport);
+                            tokio_handle().spawn(async move {
+                                let _ = transport.resize(new_size).await;
+                            });
+                        }
+
+                        prepaint_glyph_cache
+                            .borrow_mut()
+                            .ensure_scale(font_size_px, window.scale_factor());
+
+                        TerminalPrepaintState {
+                            snapshot: engine.snapshot(),
+                            cell_width,
+                            cell_height,
+                        }
+                    },
+                    move |bounds, state, window, cx| {
+                        let TerminalPrepaintState {
+                            snapshot,
+                            cell_width,
+                            cell_height,
+                        } = state;
+
+                        window.paint_quad(fill(bounds, palette.background));
+
+                        let cw = f32::from(cell_width);
+                        let ch = f32::from(cell_height);
+                        let font_size = px(font_size_px);
+
+                        for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
+                            let row_y = bounds.origin.y + px((row_idx as f32) * ch);
+
+                            for run in coalesce_row_backgrounds(
+                                row_cells,
+                                row_idx,
+                                snapshot.display_offset,
+                                snapshot.selection,
+                                &palette,
+                            ) {
+                                let x = bounds.origin.x + px((run.start_col as f32) * cw);
+                                let width = px(((run.end_col - run.start_col) as f32) * cw);
+                                window.paint_quad(fill(
+                                    Bounds::new(point(x, row_y), size(width, cell_height)),
+                                    run.color,
+                                ));
+                            }
+
+                            let mut cache = glyph_cache.borrow_mut();
+                            for (col_idx, cell) in row_cells.iter().enumerate() {
+                                if cell.flags.is_wide_spacer()
+                                    || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                                {
+                                    continue;
+                                }
+
+                                let has_decoration =
+                                    cell.flags.has_any_underline() || cell.flags.is_strikethrough();
+                                if cell.c == ' ' && !has_decoration {
+                                    continue;
+                                }
+
+                                let selected = snapshot
+                                    .selection
+                                    .map(|sel| {
+                                        sel.contains_viewport_cell(
+                                            row_idx,
+                                            col_idx,
+                                            snapshot.display_offset,
+                                        )
+                                    })
+                                    .unwrap_or(false);
+                                let (fg, _) = palette.effective_colors(cell, selected);
+
+                                let shaped = cache.get_or_shape(
+                                    cell.c, cell.flags, fg, font_size, &base_font, window,
+                                );
+                                let cell_x = bounds.origin.x + px((col_idx as f32) * cw);
+                                let align_width = if cell.flags.is_wide() {
+                                    cell_width * 2.0
+                                } else {
+                                    cell_width
+                                };
+                                let _ = shaped.paint(
+                                    point(cell_x, row_y),
+                                    cell_height,
+                                    TextAlign::Left,
+                                    Some(align_width),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+
+                        if snapshot.cursor.visible {
+                            let cursor_x = bounds.origin.x + px((snapshot.cursor.col as f32) * cw);
+                            let cursor_y = bounds.origin.y + px((snapshot.cursor.row as f32) * ch);
+                            let is_wide = snapshot
+                                .cell(snapshot.cursor.row, snapshot.cursor.col)
+                                .is_some_and(|c| c.flags.is_wide());
+                            let cursor_w = if is_wide {
+                                cell_width * 2.0
+                            } else {
+                                cell_width
+                            };
+
+                            match snapshot.cursor.shape {
+                                CursorShape::Block => {
+                                    let mut cursor_bg = palette.cursor;
+                                    cursor_bg.a = 0.75;
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(cursor_x, cursor_y),
+                                            size(cursor_w, cell_height),
+                                        ),
+                                        cursor_bg,
+                                    ));
+                                }
+                                CursorShape::HollowBlock => {
+                                    window.paint_quad(outline(
+                                        Bounds::new(
+                                            point(cursor_x, cursor_y),
+                                            size(cursor_w, cell_height),
+                                        ),
+                                        palette.cursor,
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                                CursorShape::Underline => {
+                                    let thickness = px(2.0);
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(cursor_x, cursor_y + cell_height - thickness),
+                                            size(cursor_w, thickness),
+                                        ),
+                                        palette.cursor,
+                                    ));
+                                }
+                                CursorShape::Beam => {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(cursor_x, cursor_y),
+                                            size(px(2.0), cell_height),
+                                        ),
+                                        palette.cursor,
+                                    ));
+                                }
+                                CursorShape::Hidden => {}
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{LocalPtyConfig, LocalPtyTransport};
+    use term_engine::TerminalConfig;
+
+    #[tokio::test]
+    async fn headless_pty_to_engine_pipeline_updates_snapshot_and_dirty_flag() {
+        #[cfg(unix)]
+        let pty_cfg = LocalPtyConfig::new()
+            .with_program("/bin/sh")
+            .with_args(["-c", "printf 'KAZETERM_UI_PIPELINE_OK\\n'"]);
+        #[cfg(windows)]
+        let pty_cfg = LocalPtyConfig::new()
+            .with_program("cmd.exe")
+            .with_args(["/C", "echo KAZETERM_UI_PIPELINE_OK"]);
+
+        let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
+        assert!(engine.take_dirty());
+
+        let (pty, events) = LocalPtyTransport::spawn(pty_cfg).expect("spawn PTY");
+        let transport: Arc<dyn SessionTransport> = Arc::new(pty);
+        let pump = spawn_session_pump(Arc::clone(&engine), Arc::clone(&transport), events);
+
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("session pump timed out")
+            .expect("session pump task panicked");
+
+        assert!(engine.take_dirty(), "expected dirty flag after PTY output");
+        let snap = engine.snapshot();
+        let all_text: String = (0..snap.rows)
+            .filter_map(|r| snap.line_text(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("KAZETERM_UI_PIPELINE_OK"),
+            "expected snapshot to contain PTY output, got: {all_text:?}"
+        );
+    }
+}

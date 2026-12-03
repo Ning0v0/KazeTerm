@@ -13,6 +13,7 @@ protocol.workspace = true
 term-engine.workspace = true
 intelligence.workspace = true
 gpui-kit.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
