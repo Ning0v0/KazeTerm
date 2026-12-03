@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M1 in progress (Task 1 complete: `term-engine` wrapper with `FairMutex`, selection, and snapshot API)
+* **Current Stage**: M1 in progress (Tasks 1–2 complete: `term-engine`, `LocalPtyTransport`)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -15,7 +15,7 @@
 ## M1: High-Speed Local Terminal Engine MVP
 
 * [x] Wrap `alacritty_terminal::Term` and `FairMutex` in `crates/term-engine`, implementing resize, scrollback buffer (50,000 lines default), and clipboard selection (including rectangular block selection).
-* [ ] Implement `LocalPtyTransport` (using `portable-pty`) in `crates/protocol`.
+* [x] Implement `LocalPtyTransport` (using `portable-pty`) in `crates/protocol`.
 * [ ] Implement a custom GPUI `TerminalView` canvas in `crates/ui` with dirty-flag throttled redraw, glyph/font caching, CJK double-width, and Nerd Fonts alignment.
 * [ ] Write a high-throughput stress test dumping 100MB of randomized ANSI colorized text locally, measuring FPS and peak memory usage.
 
@@ -143,3 +143,16 @@
 * Edge case noted: `alacritty_terminal::term::point_to_viewport` checks `>= 0` but not `< screen_lines`; `TerminalEngine::snapshot()` explicitly bounds-checks `vp.line < rows && vp.column.0 < cols` so scrolled-off cursors accurately report `visible = false`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (`29` tests total: `7` in `term-engine` covering TrueColor/SGR/CUP, split-UTF-8 CJK wide cells, scrollback navigation, normal & rectangular block selection, DSR write-back & output events, resize & dirty-flag coalescing, plus DAG layer check).
 * Next task: M1 Task 2 — Implement `LocalPtyTransport` (using `portable-pty`) in `crates/protocol`.
+
+### 2026-12-03 — M1 Task 2: Local PTY Transport (`crates/protocol`)
+* Dependencies & Layer 1 isolation: added `portable-pty = "0.9.0"` and `tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }` to root `[workspace.dependencies]` and inherited them in `crates/protocol/Cargo.toml` (with `core-types` only). Confirmed `bash scripts/ci/pure-rust-policy.sh` passed across all 6 targets (`2585` target-crate entries scanned, clean) and `cargo tree -p protocol -e normal` contains zero `term-engine`, `vault`, `intelligence`, or `gpui*`.
+* Public API summary (`crates/protocol::local_pty`, re-exported at crate root):
+  * `LocalPtyConfig`: `program: Option<String>`, `args: Vec<String>`, `cwd: Option<PathBuf>`, `env: Vec<(String, String)>`, `size: TerminalSize`, builder helpers, and `resolve_shell()` (Unix: `$SHELL`, `/bin/zsh` on macOS, `/bin/bash` on Linux, `/bin/sh` fallback; Windows: `pwsh.exe`, `powershell.exe`, `%COMSPEC%`, `cmd.exe` fallback; defaults `TERM=xterm-256color` and `COLORTERM=truecolor`).
+  * `SessionEventReceiver`: bounded `tokio::sync::mpsc::Receiver<SessionEvent>` wrapper (capacity `256`) exposing `recv()`, `try_recv()`, and `close()`.
+  * `LocalPtyTransport::spawn(config) -> TransportResult<(Self, SessionEventReceiver)>`: implements `core_types::SessionTransport` (`send_input`, `resize`, `open_sftp() -> Ok(None)`, `exec_oneshot() -> Err(TransportError::Unsupported)`, idempotent `close()` plus `Drop` cleanup).
+* Cross-platform PTY & concurrency notes:
+  * Drops `pair.slave` immediately after spawning the child so Unix PTYs observe EOF reliably on child exit instead of hanging.
+  * Routes blocking `portable-pty` reads/writes onto dedicated OS threads (`kazeterm-pty-reader` with 16 KiB buffer and `kazeterm-pty-writer` via a bounded 256-message channel) so `send_input` never blocks Tokio or GPUI threads and preserves FIFO input ordering.
+  * Reader thread reaps the child via `child.wait()` (avoiding Unix zombies) and handles `ErrorKind::Interrupted` and Linux slave-close `EIO` cleanly before emitting `ConnectionState::Disconnected { reason }`.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (`32` unit tests total: `4` in `protocol` verifying shell resolution, real PTY command output + `Connected`/`Disconnected` lifecycle, interactive `send_input` + `resize` + idempotent `close()`, `open_sftp`, and `exec_oneshot`, plus DAG layer check).
+* Next task: M1 Task 3 — Implement custom GPUI `TerminalView` canvas in `crates/ui` with dirty-flag throttled redraw, glyph/font caching, CJK double-width, and Nerd Fonts alignment.
