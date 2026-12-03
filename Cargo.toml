@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core-types",
+    "crates/vault",
+    "crates/protocol",
+    "crates/term-engine",
+    "crates/intelligence",
+    "crates/ui",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+# Internal crates (DAG: core-types <- {vault, protocol, term-engine} <- intelligence <- ui <- desktop)
+core-types = { path = "crates/core-types" }
+vault = { path = "crates/vault" }
+protocol = { path = "crates/protocol" }
+term-engine = { path = "crates/term-engine" }
+intelligence = { path = "crates/intelligence" }
+ui = { path = "crates/ui" }
+# External crates are added (pinned) by the task that first needs them.
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

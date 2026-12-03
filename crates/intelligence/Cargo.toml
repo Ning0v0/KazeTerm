@@ -1,0 +1,14 @@
+[package]
+name = "intelligence"
+description = "Layer 2 completion engine, history outline, and sender broadcast routing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-types.workspace = true
+term-engine.workspace = true
+
+[lints]
+workspace = true

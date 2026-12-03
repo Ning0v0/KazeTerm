@@ -1,0 +1,17 @@
+[package]
+name = "ui"
+description = "Layer 3 GPUI canvas, 5-zone Dock layout, panels, themes, and keybinding dispatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-types.workspace = true
+vault.workspace = true
+protocol.workspace = true
+term-engine.workspace = true
+intelligence.workspace = true
+
+[lints]
+workspace = true

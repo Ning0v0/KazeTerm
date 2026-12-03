@@ -1,0 +1,14 @@
+//! [Layer 1] Depends on core-types: redb + argon2 + aes-gcm encrypted vault, session tree CRUD, external importers.
+
+/// Architectural layer in the workspace DAG (see AGENTS.md §3).
+pub const LAYER: u8 = 1;
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+
+    #[test]
+    fn layer_sits_above_dependencies() {
+        assert!(black_box(super::LAYER) > black_box(core_types::LAYER));
+    }
+}

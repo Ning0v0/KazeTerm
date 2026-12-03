@@ -1,13 +1,13 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: Pre-M0 (Project directory, English documentation, and Git repository initialized)
+* **Current Stage**: M0 in progress (Task 1 complete: Cargo workspace skeleton)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
 
 ## M0: Workspace Skeleton & 6-Target CI Pipeline
 
-* [ ] Initialize the Cargo Workspace with the 6 internal crates plus `apps/desktop` skeleton.
+* [x] Initialize the Cargo Workspace with the 6 internal crates plus `apps/desktop` skeleton.
 * [ ] Implement core shared types and the `SessionTransport` trait in `crates/core-types`.
 * [ ] Create `.github/workflows/ci.yml` configuring the automated build and test matrix for all 6 targets (Windows x64/ARM64, macOS x64/ARM64, Linux x64/ARM64; pin an older glibc container or use `cargo-zigbuild` for Linux).
 * [ ] Create a minimal blank GPUI window verifying startup and HiDPI scaling across platforms.
@@ -66,3 +66,11 @@
 * Authored `PLAN.md` (full specification), `AGENTS.md` (mirrored Sections 1, 3, and 7), `PROGRESS.md` (milestone tracker & handoff log), and `.gitignore` in English.
 * Initialized Git repository on `main` and prepared initial commit for private GitHub remote (`KazeTerm`).
 * Next recommended task: Start M0 Task 1 — Initialize the Cargo Workspace (`Cargo.toml`) and create the 6 internal crates (`core-types`, `vault`, `protocol`, `term-engine`, `intelligence`, `ui`) + `apps/desktop` skeleton.
+
+### 2026-12-03 — M0 Task 1: Cargo Workspace Skeleton
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (6 passing layer unit tests). `cargo run -p desktop` outputs `KazeTerm 0.1.0 (workspace skeleton)`.
+* Workspace structure: package names match directory names (`core-types`, `vault`, `protocol`, `term-engine`, `intelligence`, `ui`, `desktop`), with library idents `core_types` and `term_engine`, and binary `kazeterm` in `apps/desktop`.
+* Dependencies & lints: internal crate dependencies route through root `[workspace.dependencies]` path entries; workspace lints set `unsafe_code = "deny"` and `clippy::all = warn` (any future crate requiring `unsafe` must opt out explicitly with justification).
+* DAG enforcement & toolchain: each library crate exposes `pub const LAYER: u8` (`0`..`3`) with unit tests verifying dependency layering; workspace uses `edition = "2024"`, `resolver = "3"`, and `rust-version = "1.85"`.
+* Deferred external dependencies: no external crates are pinned yet; `gpui` / `gpui-component` version and source (crates.io `0.2.x` vs. Zed git) must be chosen and verified across all 6 targets in M0 Task 4, while M0 Task 2 will add `bytes`, `uuid`, `async-trait`, `anyhow`, and `serde` to `[workspace.dependencies]`.
+* Next task: M0 Task 2 — Implement core shared types and the `SessionTransport` trait in `crates/core-types`.
