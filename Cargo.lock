@@ -4072,7 +4072,13 @@ name = "intelligence"
 version = "0.1.0"
 dependencies = [
  "core-types",
+ "redb",
+ "serde",
+ "serde_json",
+ "tempfile",
  "term-engine",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

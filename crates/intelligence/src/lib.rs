@@ -1,5 +1,19 @@
 //! [Layer 2] Depends on core-types, term-engine: completion engine, History Outline, Sender broadcast routing.
 
+pub mod autocomplete;
+pub mod dictionary;
+pub mod history;
+
+pub use autocomplete::{
+    AutocompleteEngine, CompletionCandidate, CompletionContext, CompletionKind, CompletionPosition,
+    parse_completion_context,
+};
+pub use dictionary::{BUILTIN_COMMANDS, CommandCategory, CommandDictionary, CommandSpec, FlagSpec};
+pub use history::{
+    DEFAULT_MAX_HISTORY_ENTRIES, HISTORY_EXPORT_VERSION, HistoryConfig, HistoryEntry, HistoryError,
+    HistoryRecordRequest, HistoryResult, HistoryStore, default_history_path,
+};
+
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).
 pub const LAYER: u8 = 2;
 
