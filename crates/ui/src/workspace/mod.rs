@@ -1,5 +1,6 @@
 //! WindTerm-style 5-region IDE workspace built on `gpui-component`'s [`DockArea`].
 
+pub mod command_palette;
 pub mod layout;
 pub mod panels;
 pub mod session_launcher;
@@ -24,29 +25,31 @@ use gpui_kit::{
 use protocol::SshTransport;
 use vault::VaultStore;
 
+pub use self::command_palette::{
+    CommandPaletteOverlay, PaletteEntry, PaletteEntryKind, PaletteMode, fuzzy_match_score,
+    rank_palette_entries,
+};
+use self::command_palette::{
+    build_command_and_theme_entries, build_open_tab_entries, build_session_entries,
+};
 use self::layout::{
     DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_dock_area_state,
 };
 use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels};
 use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
-use self::session_manager::WorkspaceVaultHandle;
+use self::session_manager::{SessionManagerPanel, WorkspaceVaultHandle};
 use self::status_bar::{StatusBarSnapshot, render_status_bar};
 use self::titlebar::{TitleBarState, render_workspace_titlebar};
+pub use crate::keybindings::{
+    CloseActiveTab, CycleTabColor, CycleTheme, FocusSessionSearch, LockVault, NewLocalTab,
+    OpenCommandPalette, OpenKeybindings, ResetLayout, SplitDown, SplitRight, ToggleBottomDock,
+    ToggleLeftDock, ToggleRightDock,
+};
+use crate::keybindings::{CommandId, KeybindingStore, active_keybindings, bind_workspace_keys};
 use crate::terminal_view::tokio_handle;
 use crate::theme::{AppSettings, AppSettingsStore, ThemeId, apply_theme};
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
-
-gpui_kit::actions!(
-    kazeterm,
-    [
-        NewLocalTab,
-        SplitRight,
-        SplitDown,
-        CycleTabColor,
-        CycleTheme
-    ]
-);
 
 /// Main IDE workspace view coordinating integrated [`TitleBar`], 5-region [`DockArea`], and status bar.
 pub struct WorkspaceView {
@@ -54,8 +57,10 @@ pub struct WorkspaceView {
     _dock_skin: Rc<DockSkin>,
     layout_store: WorkspaceLayoutStore,
     settings_store: AppSettingsStore,
+    keybinding_store: KeybindingStore,
     vault: Result<Arc<VaultStore>, String>,
     active_theme: ThemeId,
+    palette: Option<Entity<CommandPaletteOverlay>>,
     _subscriptions: Vec<Subscription>,
     save_task: Option<Task<()>>,
 }
@@ -81,6 +86,10 @@ impl WorkspaceView {
         let settings = settings_store.load_or_default();
         let active_theme = settings.theme;
         apply_theme(active_theme, cx);
+
+        let keybinding_store = KeybindingStore::default_location();
+        let keybindings = keybinding_store.load_or_default();
+        bind_workspace_keys(&keybindings, cx);
 
         let vault = VaultStore::open(default_vault_path())
             .map(Arc::new)
@@ -136,8 +145,10 @@ impl WorkspaceView {
             _dock_skin: dock_skin,
             layout_store,
             settings_store,
+            keybinding_store,
             vault,
             active_theme,
+            palette: None,
             _subscriptions: vec![sub],
             save_task: None,
         };
@@ -454,6 +465,196 @@ impl WorkspaceView {
             window.focus(&fh, cx);
         }
     }
+
+    /// Close the currently active terminal tab and move focus to the next remaining terminal.
+    pub fn close_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_panel) = self.active_terminal_entity(cx) else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(active_panel, window, cx);
+        });
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Select and focus an open center [`TerminalPanel`] matching `session_id`.
+    pub fn activate_terminal_tab(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .center_terminals(cx)
+            .into_iter()
+            .find(|panel| panel.read(cx).session_id() == session_id);
+        let Some(panel) = target else {
+            return;
+        };
+        let pid = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            area.select_panel(pid, window, cx);
+        });
+        if let Some(fh) = panel.read(cx).terminal_focus_handle(cx) {
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reveal the Left dock (`Sessions`), select `SessionManagerPanel`, and focus its search input.
+    pub fn focus_session_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dock_area.read(cx).is_dock_open(DockPlacement::Left) {
+            self.dock_area.update(cx, |area, cx| {
+                area.toggle_dock(DockPlacement::Left, window, cx);
+            });
+        }
+
+        let session_panel = {
+            let area = self.dock_area.read(cx);
+            area.layout(DockPlacement::Left).and_then(|tree| {
+                tree.panels().find_map(|pid| {
+                    area.panel(pid)
+                        .and_then(|pv| pv.view().downcast::<SessionManagerPanel>().ok())
+                })
+            })
+        };
+
+        if let Some(panel) = session_panel {
+            let pid = PanelId::from(panel.entity_id());
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(pid, window, cx);
+            });
+            panel.update(cx, |p, cx| p.focus_search(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Lock the shared encrypted [`VaultStore`] and refresh any open [`SessionManagerPanel`].
+    pub fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(store) = &self.vault {
+            store.lock();
+        }
+        let session_panel = {
+            let area = self.dock_area.read(cx);
+            area.layout(DockPlacement::Left).and_then(|tree| {
+                tree.panels().find_map(|pid| {
+                    area.panel(pid)
+                        .and_then(|pv| pv.view().downcast::<SessionManagerPanel>().ok())
+                })
+            })
+        };
+        if let Some(panel) = session_panel {
+            panel.update(cx, |p, cx| p.lock_vault_action(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Open (or switch mode / toggle) the Command Palette or Keybindings Editor overlay.
+    pub fn open_command_palette(
+        &mut self,
+        mode: PaletteMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.palette {
+            let current_mode = existing.read(cx).mode();
+            if current_mode == mode {
+                self.close_command_palette(window, cx);
+                return;
+            }
+            existing.update(cx, |overlay, cx| overlay.switch_mode(mode, window, cx));
+            cx.notify();
+            return;
+        }
+
+        let mut entries = build_command_and_theme_entries(&active_keybindings(cx));
+        let open_tabs: Vec<(SessionId, String)> = self
+            .center_terminals(cx)
+            .into_iter()
+            .map(|panel| {
+                let p = panel.read(cx);
+                (p.session_id(), p.title_text().to_string())
+            })
+            .collect();
+        entries.extend(build_open_tab_entries(&open_tabs));
+
+        if let Ok(store) = &self.vault
+            && let Ok(sessions) = store.list_sessions()
+        {
+            entries.extend(build_session_entries(&sessions));
+        }
+
+        let ws_weak = cx.entity().downgrade();
+        let store = self.keybinding_store.clone();
+        let overlay =
+            cx.new(|cx| CommandPaletteOverlay::new(mode, entries, store, ws_weak, window, cx));
+        self.palette = Some(overlay);
+        cx.notify();
+    }
+
+    /// Close the Command Palette overlay and restore focus to the active terminal pane.
+    pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            self.focus_active_terminal(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Dispatch a [`CommandId`] triggered via the Command Palette or shortcuts.
+    pub fn execute_command(&mut self, cmd: CommandId, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            CommandId::OpenCommandPalette => {
+                self.open_command_palette(PaletteMode::CommandSearch, window, cx);
+            }
+            CommandId::NewLocalTab => self.new_local_terminal(window, cx),
+            CommandId::SplitRight => self.split_active_terminal(Placement::Right, window, cx),
+            CommandId::SplitDown => self.split_active_terminal(Placement::Bottom, window, cx),
+            CommandId::CloseActiveTab => self.close_active_terminal(window, cx),
+            CommandId::ToggleLeftDock => self.toggle_dock(DockPlacement::Left, window, cx),
+            CommandId::ToggleRightDock => self.toggle_dock(DockPlacement::Right, window, cx),
+            CommandId::ToggleBottomDock => self.toggle_dock(DockPlacement::Bottom, window, cx),
+            CommandId::ResetLayout => self.reset_layout(window, cx),
+            CommandId::CycleTabColor => self.cycle_active_tab_color(cx),
+            CommandId::CycleTheme => self.cycle_theme(cx),
+            CommandId::FocusSessionSearch => self.focus_session_search(window, cx),
+            CommandId::LockVault => self.lock_vault(window, cx),
+            CommandId::OpenKeybindings => {
+                self.open_command_palette(PaletteMode::KeybindingsEditor, window, cx);
+            }
+            CommandId::Quit => cx.quit(),
+        }
+    }
+
+    /// Execute a selected [`PaletteEntry`] and close the overlay unless opening Keybindings Editor.
+    pub fn execute_palette_entry(
+        &mut self,
+        entry: PaletteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry.kind {
+            PaletteEntryKind::Command(CommandId::OpenKeybindings) => {
+                self.open_command_palette(PaletteMode::KeybindingsEditor, window, cx);
+            }
+            PaletteEntryKind::Command(cmd) => {
+                self.close_command_palette(window, cx);
+                self.execute_command(cmd, window, cx);
+            }
+            PaletteEntryKind::Theme(theme_id) => {
+                self.set_theme(theme_id, cx);
+                self.close_command_palette(window, cx);
+            }
+            PaletteEntryKind::OpenTab { session_id, .. } => {
+                self.close_command_palette(window, cx);
+                self.activate_terminal_tab(session_id, window, cx);
+            }
+            PaletteEntryKind::SavedSession { session_id, .. } => {
+                self.close_command_palette(window, cx);
+                let _ = self.launch_session(session_id, window, cx);
+            }
+        }
+    }
 }
 
 impl Render for WorkspaceView {
@@ -495,11 +696,18 @@ impl Render for WorkspaceView {
 
         div()
             .id("kazeterm-workspace-root")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette(PaletteMode::CommandSearch, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenKeybindings, window, cx| {
+                this.open_command_palette(PaletteMode::KeybindingsEditor, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewLocalTab, window, cx| {
                 this.new_local_terminal(window, cx);
             }))
@@ -509,11 +717,32 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
                 this.split_active_terminal(Placement::Bottom, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                this.close_active_terminal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| {
+                this.toggle_dock(DockPlacement::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| {
+                this.toggle_dock(DockPlacement::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBottomDock, window, cx| {
+                this.toggle_dock(DockPlacement::Bottom, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResetLayout, window, cx| {
+                this.reset_layout(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CycleTabColor, _window, cx| {
                 this.cycle_active_tab_color(cx);
             }))
             .on_action(cx.listener(|this, _: &CycleTheme, _window, cx| {
                 this.cycle_theme(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSessionSearch, window, cx| {
+                this.focus_session_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LockVault, window, cx| {
+                this.lock_vault(window, cx);
             }))
             .child(render_workspace_titlebar(&titlebar_state, cx))
             .child(
@@ -524,5 +753,6 @@ impl Render for WorkspaceView {
                     .child(self.dock_area.clone()),
             )
             .child(render_status_bar(&status_snapshot, cx))
+            .children(self.palette.clone())
     }
 }

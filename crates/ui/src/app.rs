@@ -1,13 +1,14 @@
 //! GPUI desktop application bootstrap and root view hosting the IDE workspace.
 
 use gpui_kit::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, Styled, Window, WindowBounds, WindowOptions,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, Window, WindowBounds, WindowOptions,
     component::{ActiveTheme, TitleBar},
     div, px, size,
 };
 
-use crate::workspace::{NewLocalTab, SplitDown, SplitRight, WorkspaceView};
+use crate::keybindings::{KeybindingStore, bind_workspace_keys};
+use crate::workspace::WorkspaceView;
 
 /// Default window title for the desktop application.
 pub const WINDOW_TITLE: &str = "KazeTerm — Pure Rust SSH IDE";
@@ -61,21 +62,8 @@ pub fn run_desktop_app() {
             gpui_kit::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
 
-            #[cfg(target_os = "macos")]
-            let bindings = [
-                KeyBinding::new(QUIT_KEYSTROKE, Quit, None),
-                KeyBinding::new("cmd-t", NewLocalTab, None),
-                KeyBinding::new("cmd-d", SplitRight, None),
-                KeyBinding::new("cmd-shift-d", SplitDown, None),
-            ];
-            #[cfg(not(target_os = "macos"))]
-            let bindings = [
-                KeyBinding::new(QUIT_KEYSTROKE, Quit, None),
-                KeyBinding::new("ctrl-shift-t", NewLocalTab, None),
-                KeyBinding::new("ctrl-shift-d", SplitRight, None),
-                KeyBinding::new("ctrl-shift-e", SplitDown, None),
-            ];
-            cx.bind_keys(bindings);
+            let keybindings = KeybindingStore::default_location().load_or_default();
+            bind_workspace_keys(&keybindings, cx);
             cx.activate(true);
 
             let bounds = WindowBounds::centered(

@@ -1,6 +1,7 @@
 //! [Layer 3] Depends on all crates: GPUI canvas, 5-zone Dock layout, panels, themes, and keybinding dispatch.
 
 pub mod app;
+pub mod keybindings;
 pub mod terminal_input;
 pub mod terminal_palette;
 pub mod terminal_view;
@@ -11,6 +12,13 @@ pub use app::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, KazeTermRootView, QUIT_KEYSTROKE, Quit,
     WINDOW_TITLE, run_desktop_app,
 };
+pub use keybindings::{
+    ActiveKeybindings, CloseActiveTab, CommandId, CycleTabColor, CycleTheme, FocusSessionSearch,
+    KEYBINDINGS_SCHEMA_VERSION, KeybindingConfig, KeybindingConflict, KeybindingError,
+    KeybindingStore, LockVault, NewLocalTab, OpenCommandPalette, OpenKeybindings, ResetLayout,
+    SplitDown, SplitRight, ToggleBottomDock, ToggleLeftDock, ToggleRightDock, active_keybindings,
+    bind_workspace_keys, display_shortcut,
+};
 pub use terminal_palette::{BackgroundRun, TerminalPalette, coalesce_row_backgrounds};
 pub use terminal_view::{TerminalFontConfig, TerminalView, spawn_session_pump};
 pub use theme::{
@@ -18,11 +26,13 @@ pub use theme::{
     apply_theme,
 };
 pub use workspace::{
-    CycleTabColor, CycleTheme, NewLocalTab, SplitDown, SplitRight, WorkspaceView,
+    CommandPaletteOverlay, PaletteEntry, PaletteEntryKind, PaletteMode, WorkspaceView,
+    fuzzy_match_score,
     layout::{
         ALL_PANEL_DESCRIPTORS, PanelDescriptor, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore,
         default_dock_area_state,
     },
+    rank_palette_entries,
     session_launcher::{LaunchError, SshLaunchPlan, default_vault_path, resolve_ssh_launch_plan},
     session_manager::{SessionManagerPanel, SessionTreeRow},
 };

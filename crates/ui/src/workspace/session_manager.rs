@@ -507,6 +507,18 @@ impl SessionManagerPanel {
         }
     }
 
+    /// Focus the live session tree search box from workspace shortcuts or Command Palette.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fh = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    /// Lock the vault and synchronize panel state when invoked via workspace shortcut.
+    pub fn lock_vault_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lock_vault(window, cx);
+    }
+
     fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(store) = self.vault_store() {
             store.lock();

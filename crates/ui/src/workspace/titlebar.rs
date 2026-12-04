@@ -13,8 +13,10 @@ use gpui_kit::{
     px,
 };
 
+use crate::keybindings::{CommandId, display_shortcut};
 use crate::theme::ThemeId;
 use crate::workspace::WorkspaceView;
+use crate::workspace::command_palette::PaletteMode;
 use crate::workspace::panels::{tab_color_label, tab_color_to_hsla};
 
 /// Live toolbar state reflected inside the integrated titlebar.
@@ -26,14 +28,6 @@ pub struct TitleBarState {
     pub bottom_open: bool,
     pub right_open: bool,
 }
-
-/// Platform-native shortcut hint for quitting.
-#[cfg(target_os = "macos")]
-const QUIT_HINT: &str = "Cmd+Q";
-
-/// Platform-native shortcut hint for quitting.
-#[cfg(not(target_os = "macos"))]
-const QUIT_HINT: &str = "Ctrl+Q";
 
 /// Render the frameless integrated window titlebar with IDE workspace actions.
 pub fn render_workspace_titlebar(
@@ -47,6 +41,11 @@ pub fn render_workspace_titlebar(
 
     let color_label = format!("Color: {}", tab_color_label(state.active_tab_color));
     let theme_label = format!("Theme: {}", state.active_theme.label());
+    let palette_label = format!(
+        "Palette {}",
+        display_shortcut(CommandId::OpenCommandPalette, cx)
+    );
+    let quit_hint = display_shortcut(CommandId::Quit, cx);
     let tab_dot_color = state.active_tab_color.map(tab_color_to_hsla);
 
     let make_dock_toggle = |id: &'static str,
@@ -163,6 +162,15 @@ pub fn render_workspace_titlebar(
                     cx,
                 ))
                 .child(
+                    Button::new("titlebar-command-palette")
+                        .xsmall()
+                        .secondary()
+                        .label(palette_label)
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.open_command_palette(PaletteMode::CommandSearch, window, cx);
+                        })),
+                )
+                .child(
                     Button::new("titlebar-reset-layout")
                         .xsmall()
                         .ghost()
@@ -176,7 +184,7 @@ pub fn render_workspace_titlebar(
                         .pl(px(4.0))
                         .text_xs()
                         .text_color(muted)
-                        .child(QUIT_HINT),
+                        .child(quit_hint),
                 ),
         )
 }
