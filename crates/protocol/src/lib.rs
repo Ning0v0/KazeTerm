@@ -1,8 +1,13 @@
 //! [Layer 1] Depends on core-types: SSH/SFTP/LocalPTY/Serial/Telnet, ProxyJump, port forwarding, remote metrics.
 
 pub mod local_pty;
+pub mod ssh;
 
 pub use local_pty::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
+pub use ssh::{
+    HostKeyInfo, HostKeyPolicy, HostKeyVerifier, ReconnectPolicy, SshAuthCredentials, SshConfig,
+    SshTransport,
+};
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).
 pub const LAYER: u8 = 1;

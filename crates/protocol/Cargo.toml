@@ -9,7 +9,12 @@ publish.workspace = true
 [dependencies]
 core-types.workspace = true
 portable-pty.workspace = true
+russh.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

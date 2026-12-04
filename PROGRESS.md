@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M2 in progress (Tasks 1–2 complete: encrypted `redb` vault, session tree CRUD & OpenSSH importer)
+* **Current Stage**: M2 in progress (Tasks 1–3 complete: encrypted `redb` vault, session tree CRUD & OpenSSH importer, pure-Rust `SshTransport`)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -23,7 +23,7 @@
 
 * [x] Implement `redb` storage and `argon2` + `aes-gcm` encryption in `crates/vault`, supporting master password initialization, verification, rotation, and secure key/password access (with `zeroize` throughout).
 * [x] Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer.
-* [ ] Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.
+* [x] Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.
 * [ ] Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
 * [ ] Build an in-memory mock SSH server using `russh::server` in the test suite for end-to-end integration tests.
 
@@ -212,3 +212,13 @@
   * Handles `#` comments, blank lines, quoted args, `Keyword Value` & `Keyword=Value` syntax, `~` home expansion on `IdentityFile`, multi-alias `Host`, OpenSSH "first match wins" wildcard (`*`/`?`/`!`) inheritance without creating wildcard sessions, `ProxyJump` multi-hop chains resolved to `jump_hosts: Vec<SessionId>` across both the config and existing vault sessions, `LocalForward`/`RemoteForward`/`DynamicForward`, `ForwardAgent`, `ServerAliveInterval`, and non-fatal `warnings` / `skipped_patterns`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`51` non-ignored tests passed across workspace, including `12` in `vault`: `7` new tests covering session/folder CRUD, persistence across drop & reopen, recursive rename/delete, search/tag filtering, OpenSSH first-match-wins + forwards, multi-hop `ProxyJump`, and file import; `1` explicit `#[ignore]` 100 MiB test), `bash scripts/ci/pure-rust-policy.sh`, and `VAULT ISOLATION CLEAN`.
 * Next task: M2 Task 3 — Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.
+
+### 2026-12-04 — M2 Task 3: Pure-Rust `SshTransport` (`crates/protocol`)
+* Dependencies & Layer 1 isolation: added `russh = { version = "0.65.4", default-features = false, features = ["flate2", "ring", "rsa"] }` (reusing `ring v0.17.14` already present in `Cargo.lock` because `russh 0.65.4` enforces either `ring` or `aws-lc-rs`; avoids `aws-lc-rs`, CMake, NASM, and `openssl-sys`), added `"net"` and `"io-util"` to workspace `tokio` features, and inherited `russh` + `zeroize` in `crates/protocol/Cargo.toml` (with `tempfile` in dev-dependencies). Confirmed `bash scripts/ci/pure-rust-policy.sh` passed across 6 targets (`3056` target-crate entries scanned, clean), zero forbidden C crypto crates in `cargo tree -p protocol -e normal,build --target all`, and Layer 1 `cargo tree -p protocol --depth 1 -e normal` contains only `core-types`, `portable-pty`, `russh`, `tokio`, and `zeroize`.
+* Public API summary (`crates/protocol::ssh`, re-exported from `crates/protocol/src/lib.rs`):
+  * Host key policy: `HostKeyInfo`, `HostKeyVerifier` trait, and `HostKeyPolicy` (`AcceptNew`, `Strict { verifier }`, `InsecureAcceptAll`).
+  * Reconnect & auth: `ReconnectPolicy` (`disabled`, `exponential`, `delay_for_attempt` with capped exponential backoff), `SshAuthCredentials` (`None`, `Password`, `PrivateKeyFile`, `PrivateKeyPem`, `Agent`, `from_profile` — derives `Zeroize` + `ZeroizeOnDrop` with redacted `Debug`), and `SshConfig` (`new`, `from_profile`, builder helpers).
+  * Transport: `SshTransport::connect(config) -> TransportResult<(Self, SessionEventReceiver)>` implementing `SessionTransport` (`send_input`, `resize`, `open_sftp() -> Ok(None)`, multiplexed 1 MiB capped `exec_oneshot`, idempotent `close()` + `Drop`), KeepAlive probes (`keepalive_interval` / `keepalive_max`), SSH agent authentication + `server_channel_open_agent_forward` relay (Unix `SSH_AUTH_SOCK`, Windows OpenSSH named pipe / Pageant), and background reconnect supervisor emitting `SessionEvent::StateChanged`.
+* Multiplexing hooks for M2 Task 4 & M4: `pub(crate) async fn SshTransport::active_handle()` exposes the active `Arc<russh::client::Handle<KazeSshClientHandler>>` (for future `direct-tcpip`, port forwarding, and SFTP channels), and `pub(crate) async fn SshTransport::connect_with_stream_factory()` abstracts underlying byte streams (`TcpStream` in production; in-memory `tokio::io::duplex` streams for sandbox-safe tests and future ProxyJump channels).
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including `6` new `protocol::ssh::tests` covering exponential backoff capping, credential `Debug` redaction, in-memory `russh::server` password auth + PTY echo + resize + multiplexed `exec_oneshot` + idempotent close, Ed25519 PEM & file auth, wrong-password & strict host-key rejection, and unexpected-drop auto-reconnect), `bash scripts/ci/pure-rust-policy.sh`, and Layer 1 isolation checks.
+* Next task: M2 Task 4 — Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
