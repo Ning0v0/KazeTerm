@@ -450,14 +450,13 @@ struct OpenedSshSession {
     read_half: ChannelReadHalf,
 }
 
-pub(crate) trait SshByteStream:
-    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
-{
-}
+/// Async bidirectional byte stream usable as an underlying SSH transport channel.
+pub trait SshByteStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 
 impl<T> SshByteStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 
-pub(crate) type StreamFactory = Arc<
+/// Async connector returning a boxed [`SshByteStream`] for `(host, port)`.
+pub type StreamFactory = Arc<
     dyn Fn(
             &str,
             u16,
@@ -502,7 +501,9 @@ impl SshTransport {
         Self::connect_with_stream_factory(config, default_tcp_stream_factory()).await
     }
 
-    pub(crate) async fn connect_with_stream_factory(
+    /// Connect and open a PTY shell using a caller-provided [`StreamFactory`] (useful for
+    /// ProxyJump tunnels or in-memory test streams).
+    pub async fn connect_with_stream_factory(
         config: SshConfig,
         stream_factory: StreamFactory,
     ) -> TransportResult<(Self, SessionEventReceiver)> {

@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M2 in progress (Tasks 1–4 complete: encrypted `redb` vault, session tree CRUD & OpenSSH importer, pure-Rust `SshTransport`, ProxyJump & port forwarding)
+* **Current Stage**: M2 complete (ready for M3: WindTerm-style 5-zone IDE Dock workspace)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -25,7 +25,7 @@
 * [x] Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer.
 * [x] Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.
 * [x] Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
-* [ ] Build an in-memory mock SSH server using `russh::server` in the test suite for end-to-end integration tests.
+* [x] Build an in-memory mock SSH server using `russh::server` in the test suite for end-to-end integration tests.
 
 ## M3: WindTerm-Style 5-Zone IDE Dock Interface
 
@@ -236,3 +236,17 @@
     * `Dynamic` (`-D`): pure-Rust RFC 1928 SOCKS5 `NO AUTH` (`0x05`/`0x00`) + `CONNECT` (`0x01`) supporting IPv4 (`0x01`), Domain (`0x03`), and IPv6 (`0x04`) over `channel_open_direct_tcpip` (returning RFC 1928 error codes on unsupported auth/command/address type).
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`64` non-ignored tests passed including `17` in `protocol`: `7` new forwarding & ProxyJump tests covering SOCKS5 IPv4/Domain/IPv6 + rejection cases, Local forward + bound addr, Remote forward + `forwarded-tcpip` + `cancel_tcpip_forward`, Dynamic SOCKS5 + close cleanup, empty ProxyJump delegation, and 2-hop `bastion1 -> bastion2 -> target` PTY + `exec_oneshot` + reverse teardown), `bash scripts/ci/pure-rust-policy.sh` (`3056` entries across 6 targets, clean), and `PROTOCOL ISOLATION CLEAN`.
 * Next task: M2 Task 5 — Build an end-to-end M2 integration suite (Vault + `OpenSshImport` + `ProxyJump` + `PortForward` + `SshTransport` mock server harness) and run binary dynamic-link / secret-hygiene audits to close out M2.
+
+### 2026-12-04 — M2 Task 5: Cross-Crate E2E Suite, Binary Dynamic-Link Audit & M2 Closeout
+* DAG preservation & protocol hooks:
+  * Layer 1 crates (`vault`, `protocol`, `term-engine`) remain strictly independent (`cargo tree --depth 1 -e normal` verified); added `russh` and `tempfile` strictly under `[dev-dependencies]` in `crates/ui/Cargo.toml`.
+  * Promoted `SshByteStream`, `StreamFactory`, `SshTransport::connect_with_stream_factory`, and `SshTransport::connect_via_jump_chain_with_stream_factory` to `pub`, and added `SshTransport::relay_direct_tcpip_stream` in `crates/protocol`.
+* Cross-crate E2E integration suite (`crates/ui/tests/m2_vault_ssh_e2e.rs`, 2 tests):
+  * `vault_import_jump_ssh_terminal_engine_and_local_forward_e2e`: initializes `VaultStore` (`KdfParams::for_testing`), imports a multi-host OpenSSH config (`bastion` + `prod-app` with `ProxyJump`, passphrase-encrypted Ed25519 `IdentityFile`, `LocalForward`, `DynamicForward`, `ForwardAgent`, `ServerAliveInterval`), exercises `vault.lock()` (`VaultError::Locked`), wrong password (`VaultError::InvalidMasterPassword`), unlock, credential hydration, `SshTransport::connect_via_jump_chain_with_stream_factory` through in-memory `russh::server` bastion + target servers, feeds PTY banner and echoed commands into `TerminalEngine` (verifying `TerminalSnapshot` + `take_dirty()`), runs concurrent multiplexed `exec_oneshot`, validates imported `-L` (`direct-tcpip` round-trip) and `-D` forwards, and verifies idempotent `close()` + reverse teardown order (`prod-app` before `bastion`).
+  * `secret_hygiene_redacts_all_credentials_in_debug`: confirms `VaultStore`, `SecretString`, `JumpHopConfig`, `SshConfig`, and `SshAuthCredentials` never emit plaintext passwords, passphrases, or key PEM contents in `Debug` output.
+* Cross-platform binary dynamic-link audit & CI (`scripts/ci/check-binary-links.sh`, `.github/workflows/ci.yml`):
+  * Added executable `scripts/ci/check-binary-links.sh` inspecting Mach-O (`otool -L`), ELF (`readelf -d` with `ldd` fallback), and PE (`dumpbin /dependents` with `llvm-objdump` / `objdump` fallback) binaries and failing on `libssl`, `libcrypto`, `openssl`, `libssh2`, `libsodium`, `sqlite3`, `webkit2gtk`, or `WebView2`.
+  * Wired `Audit dynamic library links (M2 DoD)` into `.github/workflows/ci.yml` (`build-and-test` across all 6 targets) and validated YAML with `ruby -ryaml`.
+  * Local `otool -L target/debug/kazeterm` audit passed (21 macOS system frameworks/dylibs: `CoreServices`, `ApplicationServices`, `CoreFoundation`, `CoreVideo`, `Carbon`, `AppKit`, `Foundation`, `libSystem.B.dylib`, `libobjc.A.dylib`, `CoreText`, `Security`, `UserNotifications`, `CoreGraphics`, `CoreData`, `CoreImage`, `CloudKit`, `QuartzCore`, `UniformTypeIdentifiers`, `Metal`, `libiconv.2.dylib`, `ColorSync` — zero forbidden libraries).
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`66` non-ignored tests passing across all crates + `1` explicit `#[ignore]` 100 MiB stress test), `bash scripts/ci/pure-rust-policy.sh` (`3056` target-crate entries scanned across 6 targets), `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), YAML syntax check, and DAG tree audit.
+* Next task (**M3 Task 1**): Integrate the `gpui-component` Dock system in `crates/ui` to construct a collapsible, draggable, serializable 5-zone IDE layout (`left`/`center`/`right`/`bottom`), connecting `VaultStore`, `SshTransport`, and `TerminalEngine`.

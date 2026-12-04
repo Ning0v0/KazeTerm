@@ -9,8 +9,8 @@ pub use forward::{PortForwardHandle, PortForwardManager};
 pub use jump::{JumpHopConfig, ProxyJumpChain};
 pub use local_pty::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
 pub use ssh::{
-    HostKeyInfo, HostKeyPolicy, HostKeyVerifier, ReconnectPolicy, SshAuthCredentials, SshConfig,
-    SshTransport,
+    HostKeyInfo, HostKeyPolicy, HostKeyVerifier, ReconnectPolicy, SshAuthCredentials,
+    SshByteStream, SshConfig, SshTransport, StreamFactory,
 };
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).

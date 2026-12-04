@@ -191,7 +191,8 @@ impl SshTransport {
             .await
     }
 
-    pub(crate) async fn connect_via_jump_chain_with_stream_factory(
+    /// Connect through `hops` -> `target` using an explicit outermost [`StreamFactory`].
+    pub async fn connect_via_jump_chain_with_stream_factory(
         hops: Vec<JumpHopConfig>,
         target: SshConfig,
         outer_factory: StreamFactory,

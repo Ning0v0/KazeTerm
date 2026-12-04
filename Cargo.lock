@@ -8162,6 +8162,8 @@ dependencies = [
  "intelligence",
  "memory-stats",
  "protocol",
+ "russh",
+ "tempfile",
  "term-engine",
  "tokio",
  "vault",

@@ -418,6 +418,29 @@ impl SshTransport {
         }
     }
 
+    /// Tunnel an arbitrary bidirectional byte stream through a multiplexed `direct-tcpip`
+    /// channel opened on this SSH connection.
+    pub async fn relay_direct_tcpip_stream<S>(
+        &self,
+        stream: S,
+        target_host: impl Into<String>,
+        target_port: u16,
+    ) -> TransportResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let handle = self.active_handle().await?;
+        handle_local_forward_stream(
+            handle,
+            stream,
+            target_host.into(),
+            target_port,
+            "127.0.0.1".to_owned(),
+            0,
+        )
+        .await
+    }
+
     pub(crate) async fn start_remote_forward_with_dialer(
         &self,
         rule: PortForwardRule,

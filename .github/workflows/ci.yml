@@ -159,6 +159,11 @@ jobs:
           ls -l "$bin"
           if command -v file >/dev/null 2>&1; then file "$bin"; fi
 
+      - name: Audit dynamic library links (M2 DoD)
+        run: |
+          bin="target/${{ matrix.target }}/debug/${{ matrix.binary }}"
+          bash scripts/ci/check-binary-links.sh "$bin" "${{ matrix.target }}"
+
       - name: Smoke test binary (headless)
         if: ${{ matrix.run_tests }}
         run: |
