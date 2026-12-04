@@ -3,27 +3,90 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use core_types::{SessionId, new_session_id};
+use core_types::{SessionId, TabColor, new_session_id};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _,
         dock::{
             BasePanel, BasePanelView, Panel, PanelBuildContext, PanelEvent, PanelInfo, PanelState,
-            panel_handle, register_panel,
+            TitleStyle, panel_handle, register_panel,
         },
     },
     div, px,
 };
 use protocol::{LocalPtyConfig, LocalPtyTransport};
+use serde::{Deserialize, Serialize};
 use term_engine::{TerminalConfig, TerminalEngine};
 
+use crate::terminal_palette::rgb_bytes;
 use crate::terminal_view::TerminalView;
 use crate::workspace::layout::{
     PANEL_OUTLINE, PANEL_QUICK_BAR, PANEL_SENDER, PANEL_SESSIONS, PANEL_SFTP, PANEL_TERMINAL,
     PANEL_TRANSFERS,
 };
+
+/// Blue tab accent complementing [`TabColor::PROD_RED`], [`TabColor::STAGING_YELLOW`],
+/// and [`TabColor::DEV_GREEN`].
+pub const TAB_COLOR_BLUE: TabColor = TabColor::rgb(0x61, 0xAF, 0xEF);
+
+/// Persisted state payload for a [`TerminalPanel`] inside `layout.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPanelPayload {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_color: Option<TabColor>,
+}
+
+/// Cycle through the built-in tab group colors (`Default -> Prod -> Staging -> Dev -> Blue -> Default`).
+pub fn next_tab_color(current: Option<TabColor>) -> Option<TabColor> {
+    match current {
+        None => Some(TabColor::PROD_RED),
+        Some(c) if c == TabColor::PROD_RED => Some(TabColor::STAGING_YELLOW),
+        Some(c) if c == TabColor::STAGING_YELLOW => Some(TabColor::DEV_GREEN),
+        Some(c) if c == TabColor::DEV_GREEN => Some(TAB_COLOR_BLUE),
+        Some(_) => None,
+    }
+}
+
+/// Human-readable label for a tab color indicator.
+pub fn tab_color_label(color: Option<TabColor>) -> &'static str {
+    match color {
+        None => "Default",
+        Some(c) if c == TabColor::PROD_RED => "Prod",
+        Some(c) if c == TabColor::STAGING_YELLOW => "Staging",
+        Some(c) if c == TabColor::DEV_GREEN => "Dev",
+        Some(c) if c == TAB_COLOR_BLUE => "Blue",
+        Some(_) => "Custom",
+    }
+}
+
+/// Convert [`core_types::TabColor`] to a GPUI [`Hsla`] color.
+pub fn tab_color_to_hsla(color: TabColor) -> Hsla {
+    rgb_bytes(color.r, color.g, color.b)
+}
+
+/// Build a serialized [`PanelState`] for a terminal tab.
+pub fn build_terminal_panel_state(title: &str, tab_color: Option<TabColor>) -> PanelState {
+    let payload = TerminalPanelPayload {
+        title: title.to_owned(),
+        tab_color,
+    };
+    PanelState {
+        panel_name: PANEL_TERMINAL.to_owned(),
+        children: Vec::new(),
+        info: PanelInfo::panel(serde_json::to_value(payload).unwrap_or(serde_json::Value::Null)),
+    }
+}
+
+/// Parse persisted terminal title & tab color from [`PanelInfo`], defaulting missing fields cleanly.
+pub fn parse_terminal_panel_payload(info: &PanelInfo) -> Option<TerminalPanelPayload> {
+    let PanelInfo::Panel(value) = info else {
+        return None;
+    };
+    serde_json::from_value::<TerminalPanelPayload>(value.clone()).ok()
+}
 
 static NEXT_TERMINAL_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -36,6 +99,7 @@ fn next_default_terminal_title() -> String {
 pub struct TerminalPanel {
     session_id: SessionId,
     title: SharedString,
+    tab_color: Option<TabColor>,
     is_active: bool,
     focus_handle: FocusHandle,
     terminal: Result<Entity<TerminalView>, String>,
@@ -44,6 +108,15 @@ pub struct TerminalPanel {
 impl TerminalPanel {
     /// Spawn a new live local PTY session inside a dockable [`TerminalPanel`].
     pub fn spawn_local(title: Option<String>, cx: &mut Context<Self>) -> Self {
+        Self::spawn_local_with_color(title, None, cx)
+    }
+
+    /// Spawn a new live local PTY session with an optional [`TabColor`].
+    pub fn spawn_local_with_color(
+        title: Option<String>,
+        tab_color: Option<TabColor>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let session_id = new_session_id();
         let resolved_title = title
             .filter(|t| !t.trim().is_empty())
@@ -61,6 +134,7 @@ impl TerminalPanel {
         Self {
             session_id,
             title: SharedString::from(resolved_title),
+            tab_color,
             is_active: false,
             focus_handle: cx.focus_handle(),
             terminal,
@@ -73,6 +147,19 @@ impl TerminalPanel {
 
     pub fn title_text(&self) -> &SharedString {
         &self.title
+    }
+
+    pub fn tab_color(&self) -> Option<TabColor> {
+        self.tab_color
+    }
+
+    /// Update this tab's group color, notify the workspace to persist layout, and repaint.
+    pub fn set_tab_color(&mut self, color: Option<TabColor>, cx: &mut Context<Self>) {
+        if self.tab_color != color {
+            self.tab_color = color;
+            cx.emit(PanelEvent::LayoutChanged);
+            cx.notify();
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -134,11 +221,7 @@ impl BasePanel for TerminalPanel {
     }
 
     fn dump(&self, _cx: &App) -> PanelState {
-        PanelState {
-            panel_name: PANEL_TERMINAL.to_owned(),
-            children: Vec::new(),
-            info: PanelInfo::panel(serde_json::json!({ "title": self.title.as_ref() })),
-        }
+        build_terminal_panel_state(self.title.as_ref(), self.tab_color)
     }
 }
 
@@ -148,7 +231,36 @@ impl Panel for TerminalPanel {
     }
 
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.title.clone()
+        match self.tab_color {
+            Some(color) => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(tab_color_to_hsla(color)),
+                )
+                .child(self.title.clone()),
+            None => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(self.title.clone()),
+        }
+    }
+
+    fn title_style(&self, cx: &App) -> Option<TitleStyle> {
+        self.tab_color.map(|color| {
+            let mut tint = tab_color_to_hsla(color);
+            tint.a = 0.16;
+            TitleStyle {
+                background: tint,
+                foreground: cx.theme().foreground,
+            }
+        })
     }
 
     fn inner_padding(&self, _cx: &App) -> bool {
@@ -310,21 +422,18 @@ fn render_placeholder_body(
         )
 }
 
-fn persisted_terminal_title(ctx: &PanelBuildContext<'_>) -> Option<String> {
-    let PanelInfo::Panel(value) = ctx.info() else {
-        return None;
-    };
-    value
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
+fn persisted_terminal_payload(ctx: &PanelBuildContext<'_>) -> (Option<String>, Option<TabColor>) {
+    match parse_terminal_panel_payload(ctx.info()) {
+        Some(payload) => (Some(payload.title), payload.tab_color),
+        None => (None, None),
+    }
 }
 
 /// Register all 7 workspace panels in `gpui-component`'s global [`gpui_kit::component::dock::PanelRegistry`].
 pub fn register_workspace_panels(cx: &mut App) {
     register_panel(cx, PANEL_TERMINAL, |ctx, _window, cx| {
-        let title = persisted_terminal_title(&ctx);
-        panel_handle(cx.new(|cx| TerminalPanel::spawn_local(title, cx)))
+        let (title, tab_color) = persisted_terminal_payload(&ctx);
+        panel_handle(cx.new(|cx| TerminalPanel::spawn_local_with_color(title, tab_color, cx)))
     });
     register_panel(cx, PANEL_SESSIONS, |_ctx, _window, cx| {
         panel_handle(cx.new(SessionManagerPanel::new))
@@ -349,4 +458,40 @@ pub fn register_workspace_panels(cx: &mut App) {
 /// Wrap a typed [`Panel`] entity into a dock-compatible [`BasePanelView`].
 pub(crate) fn into_dock_panel<P: Panel>(entity: Entity<P>) -> Arc<dyn BasePanelView> {
     panel_handle(entity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_panel_state_round_trips_title_and_tab_color_and_defaults_legacy() {
+        let state_colored = build_terminal_panel_state("prod-db", Some(TabColor::PROD_RED));
+        let parsed = parse_terminal_panel_payload(&state_colored.info).expect("parse colored");
+        assert_eq!(parsed.title, "prod-db");
+        assert_eq!(parsed.tab_color, Some(TabColor::PROD_RED));
+
+        let state_plain = build_terminal_panel_state("Local Shell 2", None);
+        let parsed_plain = parse_terminal_panel_payload(&state_plain.info).expect("parse plain");
+        assert_eq!(parsed_plain.title, "Local Shell 2");
+        assert_eq!(parsed_plain.tab_color, None);
+
+        // Legacy v1 layout.json payload with no `tab_color` key
+        let legacy_info = PanelInfo::panel(serde_json::json!({ "title": "Local Shell 1" }));
+        let parsed_legacy = parse_terminal_panel_payload(&legacy_info).expect("parse legacy");
+        assert_eq!(parsed_legacy.title, "Local Shell 1");
+        assert_eq!(parsed_legacy.tab_color, None);
+
+        // Color cycling loop
+        let c1 = next_tab_color(None);
+        let c2 = next_tab_color(c1);
+        let c3 = next_tab_color(c2);
+        let c4 = next_tab_color(c3);
+        let c5 = next_tab_color(c4);
+        assert_eq!(c1, Some(TabColor::PROD_RED));
+        assert_eq!(c2, Some(TabColor::STAGING_YELLOW));
+        assert_eq!(c3, Some(TabColor::DEV_GREEN));
+        assert_eq!(c4, Some(TAB_COLOR_BLUE));
+        assert_eq!(c5, None);
+    }
 }

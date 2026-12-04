@@ -3,58 +3,76 @@
 pub mod layout;
 pub mod panels;
 pub mod status_bar;
+pub mod titlebar;
 
 use std::rc::Rc;
 use std::time::Duration;
 
+use core_types::TabColor;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-        dock::{DockArea, DockEvent, DockPlacement, DockSkin, PanelStyle},
+        ActiveTheme as _, Placement,
+        dock::{DockArea, DockEvent, DockPlacement, DockSkin, InsertTarget, PanelId, PanelStyle},
     },
-    div, px,
+    div,
 };
 
 use self::layout::{
     DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_dock_area_state,
 };
-use self::panels::{TerminalPanel, into_dock_panel, register_workspace_panels};
+use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels};
 use self::status_bar::{StatusBarSnapshot, render_status_bar};
+use self::titlebar::{TitleBarState, render_workspace_titlebar};
+use crate::theme::{AppSettings, AppSettingsStore, ThemeId, apply_theme};
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// Platform-native quit shortcut label displayed in the top IDE chrome strip.
-#[cfg(target_os = "macos")]
-const QUIT_HINT: &str = "Cmd+Q";
+gpui_kit::actions!(
+    kazeterm,
+    [
+        NewLocalTab,
+        SplitRight,
+        SplitDown,
+        CycleTabColor,
+        CycleTheme
+    ]
+);
 
-/// Platform-native quit shortcut label displayed in the top IDE chrome strip.
-#[cfg(not(target_os = "macos"))]
-const QUIT_HINT: &str = "Ctrl+Q";
-
-/// Main IDE workspace view coordinating top chrome, 5-region [`DockArea`], and footer status bar.
+/// Main IDE workspace view coordinating integrated [`TitleBar`], 5-region [`DockArea`], and status bar.
 pub struct WorkspaceView {
     dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
     layout_store: WorkspaceLayoutStore,
+    settings_store: AppSettingsStore,
+    active_theme: ThemeId,
     _subscriptions: Vec<Subscription>,
     save_task: Option<Task<()>>,
 }
 
 impl WorkspaceView {
-    /// Construct the workspace using the default per-OS `layout.json` location.
+    /// Construct the workspace using the default per-OS `layout.json` and `settings.json` locations.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_store(WorkspaceLayoutStore::default_location(), window, cx)
+        Self::new_with_stores(
+            WorkspaceLayoutStore::default_location(),
+            AppSettingsStore::default_location(),
+            window,
+            cx,
+        )
     }
 
-    /// Construct the workspace backed by an explicit [`WorkspaceLayoutStore`].
-    pub fn new_with_store(
+    /// Construct the workspace backed by explicit [`WorkspaceLayoutStore`] and [`AppSettingsStore`].
+    pub fn new_with_stores(
         layout_store: WorkspaceLayoutStore,
+        settings_store: AppSettingsStore,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let settings = settings_store.load_or_default();
+        let active_theme = settings.theme;
+        apply_theme(active_theme, cx);
+
         register_workspace_panels(cx);
 
         let (dock_area, dock_skin) =
@@ -99,6 +117,8 @@ impl WorkspaceView {
             dock_area,
             _dock_skin: dock_skin,
             layout_store,
+            settings_store,
+            active_theme,
             _subscriptions: vec![sub],
             save_task: None,
         };
@@ -123,6 +143,80 @@ impl WorkspaceView {
             window.focus(&fh, cx);
         }
         cx.notify();
+    }
+
+    /// Split the active center terminal pane horizontally (`Placement::Right`) or vertically (`Placement::Bottom`).
+    pub fn split_active_terminal(
+        &mut self,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_node = self.active_terminal_entity(cx).and_then(|active_panel| {
+            let pid = PanelId::from(active_panel.entity_id());
+            self.dock_area
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .and_then(|tree| tree.find_panel_node(pid))
+        });
+
+        let new_panel = cx.new(|cx| TerminalPanel::spawn_local(None, cx));
+        let new_panel_id = PanelId::from(new_panel.entity_id());
+        let focus = new_panel.read(cx).terminal_focus_handle(cx);
+
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                into_dock_panel(new_panel),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
+            if let Some(node) = target_node {
+                area.move_panel(
+                    new_panel_id,
+                    InsertTarget::Split {
+                        node,
+                        placement,
+                        size: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+
+        if let Some(fh) = focus {
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cycle the [`TabColor`] of the currently active terminal tab.
+    pub fn cycle_active_tab_color(&mut self, cx: &mut Context<Self>) {
+        let Some(active_panel) = self.active_terminal_entity(cx) else {
+            return;
+        };
+        let next_color = next_tab_color(active_panel.read(cx).tab_color());
+        active_panel.update(cx, |panel, cx| {
+            panel.set_tab_color(next_color, cx);
+        });
+        let dock_area = self.dock_area.clone();
+        self.schedule_layout_save(dock_area, cx);
+        cx.notify();
+    }
+
+    /// Switch the synchronized application theme and persist `settings.json`.
+    pub fn set_theme(&mut self, theme_id: ThemeId, cx: &mut Context<Self>) {
+        self.active_theme = theme_id;
+        apply_theme(theme_id, cx);
+        let _ = self.settings_store.save(&AppSettings { theme: theme_id });
+        cx.notify();
+    }
+
+    /// Cycle cleanly through built-in themes (`Dark -> Light -> Dracula -> OneDark`).
+    pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.set_theme(self.active_theme.next(), cx);
     }
 
     /// Collapse or expand the specified perimeter dock (`Left`, `Right`, or `Bottom`).
@@ -171,113 +265,26 @@ impl WorkspaceView {
             .collect()
     }
 
-    fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn active_terminal_entity(&self, cx: &App) -> Option<Entity<TerminalPanel>> {
         let terminals = self.center_terminals(cx);
-        let target = terminals
+        terminals
             .iter()
             .find(|panel| panel.read(cx).is_active())
-            .or_else(|| terminals.first());
-        if let Some(panel) = target
+            .cloned()
+            .or_else(|| terminals.into_iter().next())
+    }
+
+    fn active_tab_color(&self, cx: &App) -> Option<TabColor> {
+        self.active_terminal_entity(cx)
+            .and_then(|panel| panel.read(cx).tab_color())
+    }
+
+    fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.active_terminal_entity(cx)
             && let Some(fh) = panel.read(cx).terminal_focus_handle(cx)
         {
             window.focus(&fh, cx);
         }
-    }
-
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let area = self.dock_area.read(cx);
-        let left_open = area.is_dock_open(DockPlacement::Left);
-        let bottom_open = area.is_dock_open(DockPlacement::Bottom);
-        let right_open = area.is_dock_open(DockPlacement::Right);
-        let theme = cx.theme();
-        let bg = theme.secondary;
-        let border = theme.border;
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-
-        let make_toggle = |id: &'static str,
-                           label: &'static str,
-                           open: bool,
-                           placement: DockPlacement,
-                           cx: &mut Context<Self>| {
-            let btn = Button::new(id).xsmall().label(label);
-            let btn = if open { btn.secondary() } else { btn.ghost() };
-            btn.on_click(cx.listener(move |this, _ev, window, cx| {
-                this.toggle_dock(placement, window, cx);
-            }))
-        };
-
-        div()
-            .flex()
-            .flex_row()
-            .h(px(34.0))
-            .px(px(12.0))
-            .items_center()
-            .justify_between()
-            .bg(bg)
-            .border_b_1()
-            .border_color(border)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(div().text_sm().text_color(fg).child("KazeTerm"))
-                    .child(
-                        Button::new("new-local-tab")
-                            .xsmall()
-                            .primary()
-                            .label("+ New Local Tab")
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.new_local_terminal(window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(make_toggle(
-                        "toggle-left-dock",
-                        "Left",
-                        left_open,
-                        DockPlacement::Left,
-                        cx,
-                    ))
-                    .child(make_toggle(
-                        "toggle-bottom-dock",
-                        "Bottom",
-                        bottom_open,
-                        DockPlacement::Bottom,
-                        cx,
-                    ))
-                    .child(make_toggle(
-                        "toggle-right-dock",
-                        "Right",
-                        right_open,
-                        DockPlacement::Right,
-                        cx,
-                    ))
-                    .child(
-                        Button::new("reset-layout")
-                            .xsmall()
-                            .ghost()
-                            .label("Reset Layout")
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.reset_layout(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .pl(px(6.0))
-                            .text_xs()
-                            .text_color(muted)
-                            .child(QUIT_HINT),
-                    ),
-            )
     }
 }
 
@@ -290,26 +297,57 @@ impl Render for WorkspaceView {
             .or_else(|| terminals.first())
             .and_then(|panel| panel.read(cx).grid_size(cx));
 
+        let active_tab_color = self.active_tab_color(cx);
         let area = self.dock_area.read(cx);
+        let left_open = area.is_dock_open(DockPlacement::Left);
+        let right_open = area.is_dock_open(DockPlacement::Right);
+        let bottom_open = area.is_dock_open(DockPlacement::Bottom);
+
+        let titlebar_state = TitleBarState {
+            active_tab_color,
+            active_theme: self.active_theme,
+            left_open,
+            bottom_open,
+            right_open,
+        };
+
         let status_snapshot = StatusBarSnapshot {
             os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
             scale_factor: window.scale_factor(),
             active_grid,
             terminal_count: terminals.len(),
-            left_open: area.is_dock_open(DockPlacement::Left),
-            right_open: area.is_dock_open(DockPlacement::Right),
-            bottom_open: area.is_dock_open(DockPlacement::Bottom),
+            left_open,
+            right_open,
+            bottom_open,
         };
 
         let theme = cx.theme();
+        let bg = theme.background;
+        let fg = theme.foreground;
+
         div()
             .id("kazeterm-workspace-root")
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(self.render_top_bar(cx))
+            .bg(bg)
+            .text_color(fg)
+            .on_action(cx.listener(|this, _: &NewLocalTab, window, cx| {
+                this.new_local_terminal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.split_active_terminal(Placement::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                this.split_active_terminal(Placement::Bottom, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleTabColor, _window, cx| {
+                this.cycle_active_tab_color(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleTheme, _window, cx| {
+                this.cycle_theme(cx);
+            }))
+            .child(render_workspace_titlebar(&titlebar_state, cx))
             .child(
                 div()
                     .flex_1()

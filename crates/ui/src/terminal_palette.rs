@@ -4,7 +4,7 @@ use gpui_kit::{Hsla, Rgba, rgb};
 use term_engine::{SelectionBounds, SnapshotCell, TerminalColor, TerminalNamedColor};
 
 /// Terminal color theme used to resolve ANSI, 256-color, and TrueColor attributes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerminalPalette {
     pub background: Hsla,
     pub foreground: Hsla,
@@ -15,6 +15,97 @@ pub struct TerminalPalette {
 
 impl Default for TerminalPalette {
     fn default() -> Self {
+        Self::one_dark()
+    }
+}
+
+impl TerminalPalette {
+    /// Crisp neutral dark slate palette (`Dark`).
+    pub fn dark() -> Self {
+        Self {
+            background: rgb(0x181A1F).into(),
+            foreground: rgb(0xE6EDF3).into(),
+            cursor: rgb(0x58A6FF).into(),
+            selection_bg: rgb(0x2D3A4F).into(),
+            ansi: [
+                rgb(0x21262D).into(), // 0: Black
+                rgb(0xF85149).into(), // 1: Red
+                rgb(0x3FB950).into(), // 2: Green
+                rgb(0xD29922).into(), // 3: Yellow
+                rgb(0x58A6FF).into(), // 4: Blue
+                rgb(0xBC8CFF).into(), // 5: Magenta
+                rgb(0x39C5CF).into(), // 6: Cyan
+                rgb(0xB1BAC4).into(), // 7: White
+                rgb(0x6E7681).into(), // 8: Bright Black
+                rgb(0xFF7B72).into(), // 9: Bright Red
+                rgb(0x56D364).into(), // 10: Bright Green
+                rgb(0xE3B341).into(), // 11: Bright Yellow
+                rgb(0x79C0FF).into(), // 12: Bright Blue
+                rgb(0xD2A8FF).into(), // 13: Bright Magenta
+                rgb(0x56D4DD).into(), // 14: Bright Cyan
+                rgb(0xF0F6FC).into(), // 15: Bright White
+            ],
+        }
+    }
+
+    /// High-contrast daylight palette (`Light`).
+    pub fn light() -> Self {
+        Self {
+            background: rgb(0xFAFAFA).into(),
+            foreground: rgb(0x24292F).into(),
+            cursor: rgb(0x0969DA).into(),
+            selection_bg: rgb(0xDDF4FF).into(),
+            ansi: [
+                rgb(0x24292F).into(), // 0: Black
+                rgb(0xCF222E).into(), // 1: Red
+                rgb(0x116329).into(), // 2: Green
+                rgb(0x9A6700).into(), // 3: Yellow
+                rgb(0x0969DA).into(), // 4: Blue
+                rgb(0x8250DF).into(), // 5: Magenta
+                rgb(0x1B7C83).into(), // 6: Cyan
+                rgb(0x6E7781).into(), // 7: White
+                rgb(0x57606A).into(), // 8: Bright Black
+                rgb(0xA40E26).into(), // 9: Bright Red
+                rgb(0x1A7F37).into(), // 10: Bright Green
+                rgb(0xBF8700).into(), // 11: Bright Yellow
+                rgb(0x218BFF).into(), // 12: Bright Blue
+                rgb(0xA475F9).into(), // 13: Bright Magenta
+                rgb(0x3192AA).into(), // 14: Bright Cyan
+                rgb(0x8C959F).into(), // 15: Bright White
+            ],
+        }
+    }
+
+    /// Classic Dracula dark purple palette (`Dracula`).
+    pub fn dracula() -> Self {
+        Self {
+            background: rgb(0x282A36).into(),
+            foreground: rgb(0xF8F8F2).into(),
+            cursor: rgb(0xFF79C6).into(),
+            selection_bg: rgb(0x44475A).into(),
+            ansi: [
+                rgb(0x21222C).into(), // 0: Black
+                rgb(0xFF5555).into(), // 1: Red
+                rgb(0x50FA7B).into(), // 2: Green
+                rgb(0xF1FA8C).into(), // 3: Yellow
+                rgb(0xBD93F9).into(), // 4: Blue
+                rgb(0xFF79C6).into(), // 5: Magenta
+                rgb(0x8BE9FD).into(), // 6: Cyan
+                rgb(0xF8F8F2).into(), // 7: White
+                rgb(0x6272A4).into(), // 8: Bright Black
+                rgb(0xFF6E6E).into(), // 9: Bright Red
+                rgb(0x69FF94).into(), // 10: Bright Green
+                rgb(0xFFFFA5).into(), // 11: Bright Yellow
+                rgb(0xD6ACFF).into(), // 12: Bright Blue
+                rgb(0xFF92DF).into(), // 13: Bright Magenta
+                rgb(0xA4FFFF).into(), // 14: Bright Cyan
+                rgb(0xFFFFFF).into(), // 15: Bright White
+            ],
+        }
+    }
+
+    /// Atom OneDark inspired palette (`OneDark`).
+    pub fn one_dark() -> Self {
         Self {
             background: rgb(0x1E2127).into(),
             foreground: rgb(0xABB2BF).into(),
@@ -40,9 +131,7 @@ impl Default for TerminalPalette {
             ],
         }
     }
-}
 
-impl TerminalPalette {
     /// Resolve any [`TerminalColor`] into a GPUI [`Hsla`] color.
     pub fn resolve(&self, color: TerminalColor) -> Hsla {
         match color {
@@ -130,7 +219,7 @@ fn dim_color(mut color: Hsla) -> Hsla {
     color
 }
 
-fn rgb_bytes(r: u8, g: u8, b: u8) -> Hsla {
+pub(crate) fn rgb_bytes(r: u8, g: u8, b: u8) -> Hsla {
     Hsla::from(Rgba {
         r: f32::from(r) / 255.0,
         g: f32::from(g) / 255.0,

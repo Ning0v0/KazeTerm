@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M3 in progress (Task 1 complete: 5-region `gpui-component` IDE Dock workspace & `layout.json` persistence)
+* **Current Stage**: M3 in progress (Tasks 1–2 complete: 5-region IDE Dock workspace, multi-theme engine, tab group coloring, pane splits, and integrated TitleBar)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -30,7 +30,7 @@
 ## M3: WindTerm-Style 5-Zone IDE Dock Interface
 
 * [x] Integrate the `gpui-component` Dock system to construct a collapsible, draggable, serializable 5-zone layout (left/center/right/bottom).
-* [ ] Implement tab group coloring, nested multi-pane splitting, frameless titlebar, and built-in themes (Dark / Light / Dracula / OneDark).
+* [x] Implement tab group coloring, nested multi-pane splitting, frameless titlebar, and built-in themes (Dark / Light / Dracula / OneDark).
 * [ ] Implement the left Session Manager tree panel (add/edit/drag categorization/live filter search) and double-click to connect.
 * [ ] Implement a global keybinding dispatcher (supporting export/customization) and Command Palette.
 * [ ] Add PuTTY and Xshell configuration importers.
@@ -259,3 +259,18 @@
   * `status_bar.rs` & `mod.rs`: `WorkspaceView` wraps `DockSkin::dock_area` (with `PanelStyle::TabBar`, close buttons, and dock toggle buttons), renders the slim top header (`"KazeTerm"`, `"+ New Local Tab"`, Left/Bottom/Right dock toggle buttons, `"Reset Layout"`, quit hint), subscribes to `DockEvent::LayoutChanged` for 250ms debounced atomic persistence, and renders the bottom `render_status_bar` footer showing dock visibility badges (`L`/`B`/`R`), `OS / ARCH`, live `scale_factor`, active terminal `cols × rows`, and tab count. Updated `KazeTermRootView` (`crates/ui/src/app.rs`) to host `WorkspaceView` inside `gpui_kit::open_window` (already Root-wrapped by `gpui-kit`) while preserving `Quit` (`Cmd+Q` / `Ctrl+Q`).
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`70` non-ignored tests passing including `4` new `ui::workspace::layout::tests`), `bash scripts/ci/pure-rust-policy.sh`, `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
 * Next task (**M3 Task 2**): Implement tab group coloring, nested multi-pane splitting UX enhancements, frameless titlebar integration, and built-in themes (Dark / Light / Dracula / OneDark).
+
+### 2026-12-04 — M3 Task 2: Synchronized Multi-Theme System, Tab Group Coloring, Splits & Frameless TitleBar (`crates/ui`)
+* Synchronized multi-theme system & `settings.json` persistence (`crates/ui/src/theme.rs`, `crates/ui/src/terminal_palette.rs`, `crates/ui/src/terminal_view.rs`):
+  * Added 4 distinct built-in `TerminalPalette` presets (`dark()`, `light()`, `dracula()`, `one_dark()`) with `Default` delegating to `one_dark()`.
+  * Added `ThemeId` (`Dark`, `Light`, `Dracula`, `OneDark`), `AppThemeSpec` pairing `ThemeMode` (`Light` vs `Dark`) + `gpui-component` `ThemeColor` chrome overrides + matching `TerminalPalette`, and `ActiveAppTheme` GPUI global applied live via `apply_theme(theme_id, cx)` (`Theme::change` + `Theme::update` + `cx.set_global`).
+  * Updated `TerminalView::render` to dynamically resolve `ActiveAppTheme.palette` so theme changes repaint both IDE chrome and every live terminal pane immediately without restarting sessions.
+  * Implemented `AppSettings { theme: ThemeId }` and atomic `AppSettingsStore` (`settings.json` in `default_config_dir()` with temp-file-rename save and graceful default fallback).
+* Tab group coloring & nested splitting (`crates/ui/src/workspace/panels.rs`, `crates/ui/src/workspace/mod.rs`):
+  * Extended `TerminalPanel` with optional `core_types::TabColor`, `TerminalPanelPayload { title, tab_color }` (`build_terminal_panel_state` / `parse_terminal_panel_payload`, cleanly defaulting legacy v1 JSON without `tab_color` to `None`), colored tab dot + subtle `TitleStyle` tint, and `next_tab_color` cycling (`Default -> PROD_RED -> STAGING_YELLOW -> DEV_GREEN -> TAB_COLOR_BLUE`).
+  * Added explicit `WorkspaceView::split_active_terminal(placement, window, cx)` creating a live `TerminalPanel` beside (`Placement::Right`) or below (`Placement::Bottom`) the active center tab group via `DockArea::move_panel(..., InsertTarget::Split { ... })`.
+* Frameless integrated `TitleBar` & shortcuts (`crates/ui/src/workspace/titlebar.rs`, `crates/ui/src/workspace/status_bar.rs`, `crates/ui/src/app.rs`):
+  * Configured `WindowOptions` via `TitleBar::window_options()` (`appears_transparent: true`, macOS traffic-light safe padding, `app_owns_titlebar_drag: true`) and built `render_workspace_titlebar` hosting `KazeTerm`, `+ New Tab`, `Split Right`, `Split Down`, `Color` selector, `Theme` switcher, `Left`/`Bottom`/`Right` dock toggles, `Reset`, and quit hint.
+  * Bound GPUI actions (`NewLocalTab`, `SplitRight`, `SplitDown`, `CycleTabColor`, `CycleTheme`) and platform shortcuts (`cmd-t`/`cmd-d`/`cmd-shift-d` on macOS; `ctrl-shift-t`/`ctrl-shift-d`/`ctrl-shift-e` on Windows/Linux). Updated `render_status_bar` to consume `theme.status_bar` and `theme.status_bar_border`.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`73` non-ignored tests passing including `3` new tests covering the 4 built-in theme specs/contrast, `AppSettingsStore` round-trip/fallback, and `TerminalPanel` `title` + `TabColor` persistence/legacy default), `bash scripts/ci/pure-rust-policy.sh`, `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
+* Next task (**M3 Task 3**): Implement the live left Session Manager tree panel backed by `VaultStore` (master-password unlock/init prompt, folder/tag search filter, add/edit/clone/delete session modals, and double-click to spawn `SshTransport` / `LocalPtyTransport` tabs).

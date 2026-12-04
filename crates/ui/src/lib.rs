@@ -4,6 +4,7 @@ pub mod app;
 pub mod terminal_input;
 pub mod terminal_palette;
 pub mod terminal_view;
+pub mod theme;
 pub mod workspace;
 
 pub use app::{
@@ -12,8 +13,12 @@ pub use app::{
 };
 pub use terminal_palette::{BackgroundRun, TerminalPalette, coalesce_row_backgrounds};
 pub use terminal_view::{TerminalFontConfig, TerminalView, spawn_session_pump};
+pub use theme::{
+    ActiveAppTheme, AppSettings, AppSettingsStore, AppThemeSpec, ThemeId, active_theme_id,
+    apply_theme,
+};
 pub use workspace::{
-    WorkspaceView,
+    CycleTabColor, CycleTheme, NewLocalTab, SplitDown, SplitRight, WorkspaceView,
     layout::{
         ALL_PANEL_DESCRIPTORS, PanelDescriptor, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore,
         default_dock_area_state,

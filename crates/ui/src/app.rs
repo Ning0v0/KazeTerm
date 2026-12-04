@@ -2,11 +2,12 @@
 
 use gpui_kit::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, component::ActiveTheme,
+    Render, Styled, Window, WindowBounds, WindowOptions,
+    component::{ActiveTheme, TitleBar},
     div, px, size,
 };
 
-use crate::workspace::WorkspaceView;
+use crate::workspace::{NewLocalTab, SplitDown, SplitRight, WorkspaceView};
 
 /// Default window title for the desktop application.
 pub const WINDOW_TITLE: &str = "KazeTerm — Pure Rust SSH IDE";
@@ -52,14 +53,29 @@ impl Render for KazeTermRootView {
     }
 }
 
-/// Launch the GPUI desktop event loop and open the main centered HiDPI window.
+/// Launch the GPUI desktop event loop and open the centered frameless HiDPI window.
 pub fn run_desktop_app() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([KeyBinding::new(QUIT_KEYSTROKE, Quit, None)]);
+
+            #[cfg(target_os = "macos")]
+            let bindings = [
+                KeyBinding::new(QUIT_KEYSTROKE, Quit, None),
+                KeyBinding::new("cmd-t", NewLocalTab, None),
+                KeyBinding::new("cmd-d", SplitRight, None),
+                KeyBinding::new("cmd-shift-d", SplitDown, None),
+            ];
+            #[cfg(not(target_os = "macos"))]
+            let bindings = [
+                KeyBinding::new(QUIT_KEYSTROKE, Quit, None),
+                KeyBinding::new("ctrl-shift-t", NewLocalTab, None),
+                KeyBinding::new("ctrl-shift-d", SplitRight, None),
+                KeyBinding::new("ctrl-shift-e", SplitDown, None),
+            ];
+            cx.bind_keys(bindings);
             cx.activate(true);
 
             let bounds = WindowBounds::centered(
@@ -69,11 +85,7 @@ pub fn run_desktop_app() {
             );
             let options = WindowOptions {
                 window_bounds: Some(bounds),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(WINDOW_TITLE.into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+                ..TitleBar::window_options()
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {

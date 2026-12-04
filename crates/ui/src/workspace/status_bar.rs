@@ -60,9 +60,9 @@ pub fn render_status_bar(snapshot: &StatusBarSnapshot, cx: &App) -> impl IntoEle
         .px(px(12.0))
         .items_center()
         .justify_between()
-        .bg(theme.secondary)
+        .bg(theme.status_bar)
         .border_t_1()
-        .border_color(theme.border)
+        .border_color(theme.status_bar_border)
         .text_xs()
         .child(
             div()

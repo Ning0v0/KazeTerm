@@ -301,6 +301,12 @@ impl TerminalView {
         &self.engine
     }
 
+    /// Update the fallback terminal palette and schedule a repaint.
+    pub fn set_palette(&mut self, palette: TerminalPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
     /// Abort the output pump and asynchronously close the underlying transport immediately.
     pub fn close_transport(&self) {
         self.pump_task.abort();
@@ -470,7 +476,10 @@ impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let engine = Arc::clone(&self.engine);
         let transport = Arc::clone(&self.transport);
-        let palette = self.palette.clone();
+        let palette = cx
+            .try_global::<crate::theme::ActiveAppTheme>()
+            .map(|active| active.palette.clone())
+            .unwrap_or_else(|| self.palette.clone());
         let prepaint_palette = palette.clone();
         let font_size_px = self.font_config.size_px;
         let line_height_ratio = self.font_config.line_height_ratio;
