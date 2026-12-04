@@ -55,6 +55,10 @@ pub use workspace::{
         normalize_remote_path, parent_remote_path, toggle_permission_bit,
     },
     snippets_panel::SnippetsPanel,
+    status_bar::{
+        MetricSeverity, RemoteMetricsSummary, StatusBarSnapshot, cpu_severity, format_mem_compact,
+        format_rate_bps, normalize_sparkline_bars, render_sparkline_unicode,
+    },
     transfer_manager::{TransferJobSnapshot, TransferJobStatus, TransferManager},
     transfer_queue::TransferQueuePanel,
 };

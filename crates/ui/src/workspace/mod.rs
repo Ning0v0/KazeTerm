@@ -48,7 +48,7 @@ use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
 use self::session_manager::{SessionManagerPanel, WorkspaceVaultHandle};
 use self::sftp_explorer::{ActiveSftpContext, WorkspaceSftpHandle};
-use self::status_bar::{StatusBarSnapshot, render_status_bar};
+use self::status_bar::{RemoteMetricsSummary, StatusBarSnapshot, render_status_bar};
 use self::titlebar::{TitleBarState, render_workspace_titlebar};
 use self::transfer_manager::{TransferManager, WorkspaceTransferHandle};
 pub use crate::keybindings::{
@@ -61,6 +61,7 @@ use crate::terminal_view::tokio_handle;
 use crate::theme::{AppSettings, AppSettingsStore, ThemeId, apply_theme};
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Main IDE workspace view coordinating integrated [`TitleBar`], 5-region [`DockArea`], and status bar.
 pub struct WorkspaceView {
@@ -78,6 +79,7 @@ pub struct WorkspaceView {
     palette: Option<Entity<CommandPaletteOverlay>>,
     _subscriptions: Vec<Subscription>,
     save_task: Option<Task<()>>,
+    _status_poll_task: Task<()>,
 }
 
 impl WorkspaceView {
@@ -174,6 +176,29 @@ impl WorkspaceView {
             }
         });
 
+        let status_poll_task = cx.spawn(async move |this, cx| {
+            let mut last_sig: Option<(Option<SessionId>, u64, Option<String>, usize)> = None;
+            loop {
+                cx.background_executor().timer(STATUS_POLL_INTERVAL).await;
+                let keep_going = cx.update(|cx| {
+                    let Some(ws) = this.upgrade() else {
+                        return false;
+                    };
+                    ws.update(cx, |ws, cx| {
+                        let sig = ws.status_bar_signature(cx);
+                        if last_sig.as_ref() != Some(&sig) {
+                            last_sig = Some(sig);
+                            cx.notify();
+                        }
+                    });
+                    true
+                });
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
         let mut view = Self {
             dock_area,
             _dock_skin: dock_skin,
@@ -189,6 +214,7 @@ impl WorkspaceView {
             palette: None,
             _subscriptions: vec![sub],
             save_task: None,
+            _status_poll_task: status_poll_task,
         };
         view.focus_active_terminal(window, cx);
         view.sync_active_sftp(cx);
@@ -499,6 +525,22 @@ impl WorkspaceView {
     fn active_tab_color(&self, cx: &App) -> Option<TabColor> {
         self.active_terminal_entity(cx)
             .and_then(|panel| panel.read(cx).tab_color())
+    }
+
+    fn status_bar_signature(&self, cx: &App) -> (Option<SessionId>, u64, Option<String>, usize) {
+        let active = self.active_terminal_entity(cx);
+        let (sid, metrics_gen, cwd) = match active {
+            Some(panel) => {
+                let p = panel.read(cx);
+                (
+                    Some(p.session_id()),
+                    p.remote_metrics_generation(),
+                    p.working_dir(cx),
+                )
+            }
+            None => (None, 0, None),
+        };
+        (sid, metrics_gen, cwd, self.transfer_manager.active_count())
     }
 
     /// Return `(title, osc7_working_dir)` for the active center terminal tab, if present.
@@ -877,6 +919,9 @@ impl Render for WorkspaceView {
             .or_else(|| terminals.first());
         let active_grid = active_terminal.and_then(|panel| panel.read(cx).grid_size(cx));
         let active_cwd = active_terminal.and_then(|panel| panel.read(cx).working_dir(cx));
+        let remote_metrics = active_terminal
+            .and_then(|panel| panel.read(cx).remote_metrics_snapshot())
+            .map(|(latest, history)| RemoteMetricsSummary::from_snapshot(latest, history));
 
         let active_tab_color = self.active_tab_color(cx);
         let area = self.dock_area.read(cx);
@@ -903,6 +948,7 @@ impl Render for WorkspaceView {
             right_open,
             bottom_open,
             autocomplete_enabled: self.intelligence.autocomplete_enabled(),
+            remote_metrics,
         };
 
         let theme = cx.theme();

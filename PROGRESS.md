@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M5-A Complete (`OSC 133` command boundaries, output folding, & Right-dock `HistoryOutlinePanel` verified) -> Ready for M5-B (remote metrics sparklines) or M6
+* **Current Stage**: M5-B Complete (Background Remote Resource Monitor & Status-Bar Sparklines verified) -> Ready for M5-C (multi-line Sender & Regex keyword highlighting)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -47,7 +47,7 @@
 * [x] Implement OSC 133 command boundary tracking in `crates/term-engine`, enabling collapsible command output blocks and right-side History Outline jump-to-line navigation.
 * [x] Implement offline command dictionary loading (TOML/JSON) in `crates/intelligence`, integrating command history and cached remote paths into a cursor-anchored low-latency autocomplete popup in `crates/ui`.
 * [x] Add persistent `SnippetStore` with `{{var:default}}` template expansion, Right-dock `Snippets` & `History` panel (`PANEL_QUICK_BAR`), status-bar `AC: ON`/`AC: OFF` toggle, and M5 DoD full-stack integration test suite (`crates/ui/tests/m5_intelligence_dod.rs`).
-* [ ] Implement background remote resource monitoring via `exec_oneshot` polling `/proc/stat`, `/proc/meminfo`, and `/proc/net/dev` every 2 seconds (with macOS/BSD fallback commands), rendering live status-bar sparklines. *(deferred for post-M5/M6 polish)*
+* [x] Implement background remote resource monitoring via `exec_oneshot` polling `/proc/stat`, `/proc/meminfo`, and `/proc/net/dev` every 2 seconds (with macOS/BSD fallback commands), rendering live status-bar sparklines.
 * [ ] Implement the bottom multi-line Sender (Rope + syntax highlighting) supporting Current Tab / Same Group / Broadcast All modes, plus parameterized script buttons in the right Quick Bar. *(multi-line broadcast Sender deferred for post-M5/M6 polish; parameterized SnippetStore Quick Bar completed above)*
 * [ ] Implement the terminal Regex keyword highlighting engine (built-in `ERROR`/`WARN`/`INFO`/IP/URL rules plus user-defined rules). *(deferred for post-M5/M6 polish)*
 
@@ -465,3 +465,19 @@
   * `cargo run -p desktop -- --smoke-check`: exited `0` (`KazeTerm 0.1.0`).
   * Workspace DAG check: `DAG_LAYER012_CLEAN`, `DAG_PROTOCOL_CLEAN`, and `cargo tree -p ui -e normal --depth 1` confirms zero `russh`/`russh-sftp` in `ui` normal `[dependencies]`.
   * Next task: **M5-B** (background remote resource monitoring sparklines in status bar) or **M5-C** (multi-line Sender & Regex keyword highlighting).
+
+### 2026-12-04 — M5-B: Background Remote Resource Monitoring & Status-Bar Sparklines
+* **Pure-Rust Telemetry Parser, Delta Calculator & Background Poller (`crates/protocol/src/metrics.rs`, `crates/protocol/src/lib.rs`)**:
+  * Implemented `METRICS_PROBE_CMD` (single POSIX shell one-liner supporting Linux `/proc/stat`, `/proc/meminfo`, `/proc/net/dev` with macOS `top`/`sysctl`/`vm_stat`/`netstat -ibn` and BSD `sysctl`/`netstat -ibn` fallbacks) and `parse_metrics_probe`.
+  * Implemented `MetricsCalculator` (delta CPU percentage clamped to `0.0..=100.0`, counter-wraparound safety, loopback `lo`/`lo0` exclusion, non-wrapping RX/TX B/s rates), `MetricsHistory` (30-sample ring buffer), and cancellation-safe `RemoteMetricsMonitor` (`2s` poll interval, `1500ms` per-probe timeout, backoff on transient errors, automatic stop on `TransportError::Unsupported`/`Closed` and `Drop`).
+  * Added unit tests `linux_proc_probe_two_sample_delta_and_loopback_exclusion`, `darwin_and_bsd_fallback_and_malformed_resilience`, and `remote_metrics_monitor_polls_mock_transport_and_stops_cleanly` (`22/22` `protocol` tests passing).
+* **Status-Bar Sparklines & Per-Session UI Wiring (`crates/ui`)**:
+  * Added `MetricSeverity`, `RemoteMetricsSummary`, `cpu_severity`, `normalize_sparkline_bars`, `render_sparkline_unicode`, `format_rate_bps`, `format_mem_compact`, and `StatusBarSnapshot::remote_metrics` in `crates/ui/src/workspace/status_bar.rs` (re-exported in `crates/ui/src/lib.rs`), rendering mini GPU vertical CPU sparkline bars (`<75%` normal, `>=75%` warning, `>=90%` critical) + `CPU XX%`, `MEM X.X/Y.YG (XX%)`, and `↓rx ↑tx` throughput only for active remote sessions.
+  * Attached `RemoteMetricsMonitor` lifecycle to connected sessions in `TerminalPanel` (`crates/ui/src/workspace/panels.rs`) and added `WorkspaceView`'s 500ms dirty-only status poll task in `crates/ui/src/workspace/mod.rs`.
+  * Added unit test `sparkline_normalization_rate_and_memory_formatting` (`45/45` `ui` unit tests passing).
+* **Verification Gates Passed**:
+  * `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings`: passed (`exit 0`).
+  * `cargo test --workspace`: exited `0` — `135` passed (`15` `core-types`, `1` `desktop`, `10` `intelligence`, `22` `protocol`, `15` `term-engine`, `45` `ui` unit tests, `2` `m2_vault_ssh_e2e`, `2` `m3_workspace_dod`, `1` `m4_sftp_dod`, `4` `m5_intelligence_dod`, `2` `throughput_and_interrupt`, `16` `vault`), `0` failed, `1` ignored (`stress_100mb_ansi_throughput_and_scrollback_cap`).
+  * `bash scripts/ci/pure-rust-policy.sh` (`3078` entries across 6 targets), `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm` (`darwin`), and `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`): passed.
+  * Workspace DAG check: `DAG_LAYER012_CLEAN`, `DAG_PROTOCOL_CLEAN`, and `cargo tree -p ui -e normal --depth 1` confirms zero `russh`/`russh-sftp` in `ui` normal `[dependencies]`.
+  * Next task: **M5-C** (multi-line broadcast `Sender` panel & terminal Regex keyword highlighting engine).

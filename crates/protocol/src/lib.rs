@@ -3,12 +3,18 @@
 pub mod forward;
 pub mod jump;
 pub mod local_pty;
+pub mod metrics;
 pub mod sftp;
 pub mod ssh;
 
 pub use forward::{PortForwardHandle, PortForwardManager};
 pub use jump::{JumpHopConfig, ProxyJumpChain};
 pub use local_pty::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
+pub use metrics::{
+    CpuCounters, CpuSample, DEFAULT_METRICS_HISTORY_CAPACITY, DEFAULT_METRICS_POLL_INTERVAL,
+    DEFAULT_METRICS_POLL_TIMEOUT, METRICS_PROBE_CMD, MetricsCalculator, MetricsHistory,
+    MetricsSample, RemoteMetricsConfig, RemoteMetricsMonitor, parse_metrics_probe,
+};
 pub use sftp::{
     RusshSftpClient, TransferOptions, TransferSummary, download_file_with_progress,
     upload_file_with_progress,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use core_types::{SessionId, SessionTransport, TabColor, new_session_id};
+use core_types::{RemoteMetrics, SessionId, SessionTransport, TabColor, new_session_id};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Window,
@@ -16,7 +16,7 @@ use gpui_kit::{
     },
     div, px,
 };
-use protocol::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
+use protocol::{LocalPtyConfig, LocalPtyTransport, RemoteMetricsMonitor, SessionEventReceiver};
 use serde::{Deserialize, Serialize};
 use term_engine::{TerminalConfig, TerminalEngine};
 
@@ -116,6 +116,7 @@ pub struct TerminalPanel {
     closed: bool,
     focus_handle: FocusHandle,
     content: TerminalPanelContent,
+    metrics_monitor: Option<RemoteMetricsMonitor>,
 }
 
 impl TerminalPanel {
@@ -166,6 +167,7 @@ impl TerminalPanel {
             closed: false,
             focus_handle: cx.focus_handle(),
             content,
+            metrics_monitor: None,
         }
     }
 
@@ -183,6 +185,10 @@ impl TerminalPanel {
         } else {
             title
         };
+        let monitor = RemoteMetricsMonitor::spawn_default(
+            &crate::terminal_view::tokio_handle(),
+            Arc::clone(&transport),
+        );
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
         let view = cx.new(|cx| {
             TerminalView::new(engine, transport, events, cx)
@@ -196,6 +202,7 @@ impl TerminalPanel {
             closed: false,
             focus_handle: cx.focus_handle(),
             content: TerminalPanelContent::Live(view),
+            metrics_monitor: Some(monitor),
         }
     }
 
@@ -220,6 +227,7 @@ impl TerminalPanel {
             closed: false,
             focus_handle: cx.focus_handle(),
             content: TerminalPanelContent::Connecting(status_detail.into()),
+            metrics_monitor: None,
         }
     }
 
@@ -231,6 +239,14 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(prev) = self.metrics_monitor.take() {
+            prev.stop();
+        }
+        let monitor = RemoteMetricsMonitor::spawn_default(
+            &crate::terminal_view::tokio_handle(),
+            Arc::clone(&transport),
+        );
+        self.metrics_monitor = Some(monitor);
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
         let panel_title = self.title.to_string();
         let view = cx.new(|cx| {
@@ -348,6 +364,20 @@ impl TerminalPanel {
             TerminalPanelContent::Error(err) => Err(format!("Terminal unavailable: {err}")),
         }
     }
+
+    /// Return `(latest, cpu_series)` once remote resource metrics have arrived for this session.
+    pub fn remote_metrics_snapshot(&self) -> Option<(RemoteMetrics, Vec<f32>)> {
+        let monitor = self.metrics_monitor.as_ref()?;
+        let (latest, series) = monitor.snapshot();
+        latest.map(|m| (m, series))
+    }
+
+    /// Monotonically increasing telemetry sample counter for efficient status-bar change detection.
+    pub fn remote_metrics_generation(&self) -> u64 {
+        self.metrics_monitor
+            .as_ref()
+            .map_or(0, RemoteMetricsMonitor::generation)
+    }
 }
 
 impl EventEmitter<PanelEvent> for TerminalPanel {}
@@ -409,6 +439,9 @@ impl BasePanel for TerminalPanel {
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.closed = true;
+        if let Some(monitor) = self.metrics_monitor.take() {
+            monitor.stop();
+        }
         if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
             handle.ctx.evict_session(self.session_id);
         }
