@@ -86,12 +86,12 @@ jobs:
             run_tests: true
             binary: kazeterm.exe
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-14
             run_tests: true
             binary: kazeterm
           # Cross-compiled from the Apple Silicon runner (target installed via rustup); tests compile but do not run.
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-14
             run_tests: false
             binary: kazeterm
           - target: x86_64-unknown-linux-gnu

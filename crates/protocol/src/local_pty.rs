@@ -487,6 +487,11 @@ mod tests {
         bytes.windows(4).any(|window| window == b"\x1b[6n")
     }
 
+    /// Windows ConPTY startup is slower on hosted runners; allow extra headroom.
+    fn pty_test_timeout() -> Duration {
+        Duration::from_secs(if cfg!(windows) { 15 } else { 5 })
+    }
+
     #[test]
     fn default_shell_resolution_and_override() {
         let default_cfg = LocalPtyConfig::default();
@@ -510,7 +515,7 @@ mod tests {
         let (transport, mut events) =
             LocalPtyTransport::spawn(config).expect("spawn short-lived PTY");
 
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let result = tokio::time::timeout(pty_test_timeout(), async {
             let mut saw_connected = false;
             let mut saw_disconnected = false;
             let mut output = Vec::new();
@@ -568,6 +573,26 @@ mod tests {
         let (pty, mut events) = LocalPtyTransport::spawn(config).expect("spawn interactive PTY");
         let transport: Arc<dyn SessionTransport> = Arc::new(pty);
 
+        // ConPTY blocks the child until the terminal answers its startup cursor query.
+        // Drain and answer it before sending input so `cmd.exe` has actually started.
+        #[cfg(windows)]
+        {
+            let startup = tokio::time::timeout(pty_test_timeout(), async {
+                let mut seen = Vec::new();
+                while let Some(event) = events.recv().await {
+                    if let SessionEvent::Output(bytes) = event {
+                        seen.extend_from_slice(&bytes);
+                        if contains_dsr(&seen) {
+                            let _ = transport.send_input(Bytes::from_static(b"\x1b[1;1R")).await;
+                            return;
+                        }
+                    }
+                }
+            })
+            .await;
+            assert!(startup.is_ok(), "ConPTY startup DSR timed out");
+        }
+
         assert!(transport.open_sftp().await.expect("open_sftp").is_none());
         assert!(matches!(
             transport.exec_oneshot("id").await,
@@ -585,7 +610,7 @@ mod tests {
         let cmd = Bytes::from_static(b"echo KAZETERM_INPUT_OK\r\n");
         transport.send_input(cmd).await.expect("send input");
 
-        let output = tokio::time::timeout(Duration::from_secs(5), async {
+        let output = tokio::time::timeout(pty_test_timeout(), async {
             let mut acc = Vec::new();
             #[cfg(windows)]
             let mut replied_dsr = false;
@@ -620,7 +645,7 @@ mod tests {
             Err(TransportError::Closed)
         ));
 
-        let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
+        let disconnected = tokio::time::timeout(pty_test_timeout(), async {
             while let Some(event) = events.recv().await {
                 if let SessionEvent::StateChanged(ConnectionState::Disconnected { .. }) = event {
                     return true;

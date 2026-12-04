@@ -114,8 +114,13 @@ async fn ctrl_c_interrupts_streaming_pty_promptly() {
     ]);
     #[cfg(windows)]
     let config = LocalPtyConfig::new()
-        .with_program("cmd.exe")
-        .with_args(["/C", "for /L %i in (1,1,1000000) do @echo STREAM_%i"]);
+        .with_program("ping.exe")
+        .with_args(["-t", "127.0.0.1"]);
+
+    #[cfg(unix)]
+    let stream_marker = "STREAM_";
+    #[cfg(windows)]
+    let stream_marker = "Pinging";
 
     let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
     let (pty, events) = LocalPtyTransport::spawn(config).expect("spawn streaming PTY");
@@ -129,7 +134,7 @@ async fn ctrl_c_interrupts_streaming_pty_promptly() {
                 let snap = engine.snapshot();
                 let has_stream = (0..snap.rows).any(|r| {
                     snap.line_text(r)
-                        .is_some_and(|line| line.contains("STREAM_"))
+                        .is_some_and(|line| line.contains(stream_marker))
                 });
                 if has_stream {
                     return true;
