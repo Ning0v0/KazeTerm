@@ -277,6 +277,8 @@ pub struct AppSettings {
     pub theme: ThemeId,
     #[serde(default = "default_true")]
     pub sftp_follow_cwd: bool,
+    #[serde(default = "default_true")]
+    pub autocomplete_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -284,6 +286,7 @@ impl Default for AppSettings {
         Self {
             theme: ThemeId::default(),
             sftp_follow_cwd: true,
+            autocomplete_enabled: true,
         }
     }
 }
@@ -410,18 +413,20 @@ mod tests {
             let settings = AppSettings {
                 theme,
                 sftp_follow_cwd: theme != ThemeId::Dark,
+                autocomplete_enabled: theme != ThemeId::Light,
             };
             store.save(&settings).expect("save settings");
             assert_eq!(store.load(), Some(settings));
         }
 
-        // Existing settings.json without `sftp_follow_cwd` must deserialize with default `true`.
+        // Existing settings.json omitting new fields must deserialize with defaults `true`.
         std::fs::write(&path, br#"{"theme":"dracula"}"#).expect("write legacy settings");
         assert_eq!(
             store.load(),
             Some(AppSettings {
                 theme: ThemeId::Dracula,
                 sftp_follow_cwd: true,
+                autocomplete_enabled: true,
             })
         );
 

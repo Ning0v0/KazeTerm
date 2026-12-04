@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod keybindings;
+pub mod prompt_tracker;
 pub mod terminal_input;
 pub mod terminal_palette;
 pub mod terminal_view;
@@ -19,6 +20,10 @@ pub use keybindings::{
     SplitDown, SplitRight, ToggleBottomDock, ToggleLeftDock, ToggleRightDock, active_keybindings,
     bind_workspace_keys, display_shortcut,
 };
+pub use prompt_tracker::{
+    AcceptDelta, AutocompletePopupState, PromptInputTracker, PromptTrackerOutcome,
+    compute_accept_delta, is_sensitive_prompt_line,
+};
 pub use terminal_palette::{BackgroundRun, TerminalPalette, coalesce_row_backgrounds};
 pub use terminal_view::{TerminalFontConfig, TerminalView, spawn_session_pump};
 pub use theme::{
@@ -28,6 +33,7 @@ pub use theme::{
 pub use workspace::{
     CommandPaletteOverlay, ImportSource, PaletteEntry, PaletteEntryKind, PaletteMode,
     WorkspaceView, fuzzy_match_score,
+    intelligence_state::WorkspaceIntelligence,
     layout::{
         ALL_PANEL_DESCRIPTORS, PanelDescriptor, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore,
         default_dock_area_state,

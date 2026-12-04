@@ -1904,6 +1904,7 @@ mod tests {
             .save(&crate::theme::AppSettings {
                 theme: crate::theme::ThemeId::Dracula,
                 sftp_follow_cwd: true,
+                ..crate::theme::AppSettings::default()
             })
             .expect("seed settings");
 

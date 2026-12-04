@@ -368,6 +368,11 @@ pub struct TerminalSnapshot {
 }
 
 impl TerminalSnapshot {
+    /// Return `true` if the terminal is currently in Alternate Screen buffer mode (`vim`, `less`, etc.).
+    pub fn is_alt_screen(&self) -> bool {
+        self.alt_screen
+    }
+
     /// Borrow the cell at viewport `(row, col)`.
     pub fn cell(&self, row: usize, col: usize) -> Option<&SnapshotCell> {
         self.lines.get(row)?.get(col)

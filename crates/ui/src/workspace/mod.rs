@@ -1,6 +1,7 @@
 //! WindTerm-style 5-region IDE workspace built on `gpui-component`'s [`DockArea`].
 
 pub mod command_palette;
+pub mod intelligence_state;
 pub mod layout;
 pub mod panels;
 pub mod remote_edit;
@@ -36,6 +37,7 @@ pub use self::command_palette::{
 use self::command_palette::{
     build_command_and_theme_entries, build_open_tab_entries, build_session_entries,
 };
+use self::intelligence_state::{WorkspaceIntelligence, WorkspaceIntelligenceHandle};
 use self::layout::{
     DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_dock_area_state,
 };
@@ -69,6 +71,7 @@ pub struct WorkspaceView {
     sftp_ctx: Arc<ActiveSftpContext>,
     transfer_manager: Arc<TransferManager>,
     _remote_edit_manager: Arc<RemoteEditManager>,
+    intelligence: Arc<WorkspaceIntelligence>,
     active_theme: ThemeId,
     palette: Option<Entity<CommandPaletteOverlay>>,
     _subscriptions: Vec<Subscription>,
@@ -108,6 +111,8 @@ impl WorkspaceView {
         sftp_ctx.configure_settings(settings.sftp_follow_cwd, settings_store.clone());
         let transfer_manager = TransferManager::with_default_runtime();
         let remote_edit_manager = RemoteEditManager::with_default_runtime();
+        let intelligence = WorkspaceIntelligence::new(settings.autocomplete_enabled);
+        intelligence.configure_settings(settings.autocomplete_enabled, settings_store.clone());
         let workspace_weak = cx.entity().downgrade();
         cx.set_global(WorkspaceVaultHandle {
             store: vault.clone(),
@@ -121,6 +126,9 @@ impl WorkspaceView {
         });
         cx.set_global(WorkspaceRemoteEditHandle {
             manager: Arc::clone(&remote_edit_manager),
+        });
+        cx.set_global(WorkspaceIntelligenceHandle {
+            state: Arc::clone(&intelligence),
         });
 
         register_workspace_panels(cx);
@@ -173,6 +181,7 @@ impl WorkspaceView {
             sftp_ctx,
             transfer_manager,
             _remote_edit_manager: remote_edit_manager,
+            intelligence,
             active_theme,
             palette: None,
             _subscriptions: vec![sub],
@@ -419,6 +428,7 @@ impl WorkspaceView {
         let _ = self.settings_store.save(&AppSettings {
             theme: theme_id,
             sftp_follow_cwd: self.sftp_ctx.follow_cwd(),
+            autocomplete_enabled: self.intelligence.autocomplete_enabled(),
         });
         cx.notify();
     }

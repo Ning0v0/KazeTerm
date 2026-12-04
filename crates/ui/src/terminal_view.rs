@@ -14,17 +14,23 @@ use gpui_kit::{
     FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, ScrollDelta as GpuiScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StrikethroughStyle, Styled, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div,
-    fill, outline, point, px, size,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
+    UnderlineStyle, Window, canvas, component::ActiveTheme as _, div, fill, outline, point, px,
+    size,
 };
+use intelligence::CompletionKind;
 use protocol::SessionEventReceiver;
 use term_engine::{
     CellFlags, CellSide, CursorShape, ScrollDelta, SelectionKind, TerminalEngine, TerminalSnapshot,
 };
 
 use crate::{
+    prompt_tracker::{
+        AutocompletePopupState, PromptInputTracker, PromptTrackerOutcome, compute_accept_delta,
+    },
     terminal_input::{encode_keystroke, encode_paste, is_copy_shortcut, is_paste_shortcut},
     terminal_palette::{TerminalPalette, coalesce_row_backgrounds},
+    workspace::intelligence_state::WorkspaceIntelligenceHandle,
 };
 
 const FRAME_PACING_INTERVAL: Duration = Duration::from_millis(8);
@@ -221,6 +227,7 @@ struct TerminalPrepaintState {
 pub struct TerminalView {
     engine: Arc<TerminalEngine>,
     transport: Arc<dyn SessionTransport>,
+    session_label: Option<String>,
     focus_handle: FocusHandle,
     palette: TerminalPalette,
     font_config: TerminalFontConfig,
@@ -228,7 +235,10 @@ pub struct TerminalView {
     glyph_cache: Rc<RefCell<GlyphCache>>,
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     cell_metrics: Rc<Cell<(Pixels, Pixels)>>,
+    last_cursor: Rc<Cell<(usize, usize)>>,
     last_size: Rc<Cell<TerminalSize>>,
+    prompt_tracker: PromptInputTracker,
+    autocomplete: AutocompletePopupState,
     is_selecting: bool,
     scroll_pixel_remainder: f32,
     pump_task: tokio::task::JoinHandle<()>,
@@ -274,6 +284,7 @@ impl TerminalView {
         Self {
             engine,
             transport,
+            session_label: None,
             focus_handle: cx.focus_handle(),
             palette: TerminalPalette::default(),
             font_config,
@@ -281,12 +292,24 @@ impl TerminalView {
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             bounds_cell: Rc::new(Cell::new(Bounds::default())),
             cell_metrics: Rc::new(Cell::new((px(8.0), px(18.0)))),
+            last_cursor: Rc::new(Cell::new((0, 0))),
             last_size: Rc::new(Cell::new(initial_size)),
+            prompt_tracker: PromptInputTracker::new(),
+            autocomplete: AutocompletePopupState::new(),
             is_selecting: false,
             scroll_pixel_remainder: 0.0,
             pump_task,
             _pacing_task: pacing_task,
         }
+    }
+
+    /// Attach a human-readable session title used to tag recorded command history entries.
+    pub fn with_session_label(mut self, label: impl Into<String>) -> Self {
+        let trimmed = label.into();
+        if !trimmed.trim().is_empty() {
+            self.session_label = Some(trimmed);
+        }
+        self
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -357,6 +380,52 @@ impl TerminalView {
         (row, col, side)
     }
 
+    fn refresh_autocomplete(&mut self, snap: &TerminalSnapshot, cx: &App) {
+        let Some(intel) = cx.try_global::<WorkspaceIntelligenceHandle>() else {
+            self.autocomplete.clear();
+            return;
+        };
+        let buf = self.prompt_tracker.buffer();
+        if !intel.state.autocomplete_enabled()
+            || snap.is_alt_screen()
+            || self.prompt_tracker.is_suppressed()
+            || buf.is_empty()
+            || buf.starts_with(char::is_whitespace)
+        {
+            self.autocomplete.clear();
+            return;
+        }
+        let cands = intel
+            .state
+            .complete(buf, self.prompt_tracker.cursor_byte(), 8);
+        self.autocomplete.update(buf, cands);
+    }
+
+    fn accept_completion_at(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
+        let Some(cand) = self.autocomplete.candidates.get(idx).cloned() else {
+            return false;
+        };
+        let Some(delta) = compute_accept_delta(
+            self.prompt_tracker.buffer(),
+            self.prompt_tracker.cursor_byte(),
+            &cand,
+        ) else {
+            return false;
+        };
+        let bytes = delta.to_pty_bytes();
+        self.prompt_tracker.apply_accept_delta(&delta);
+        self.autocomplete.clear();
+        self.engine.scroll_to_bottom();
+        self.send_bytes(bytes);
+        cx.notify();
+        true
+    }
+
+    fn accept_selected_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let idx = self.autocomplete.selected_index;
+        self.accept_completion_at(idx, cx)
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -378,6 +447,13 @@ impl TerminalView {
                 && !text.is_empty()
             {
                 let snap = self.engine.snapshot();
+                let cursor_row_text = snap.line_text(snap.cursor.row);
+                self.prompt_tracker.handle_paste(
+                    &text,
+                    snap.is_alt_screen(),
+                    cursor_row_text.as_deref(),
+                );
+                self.refresh_autocomplete(&snap, cx);
                 self.engine.scroll_to_bottom();
                 self.send_bytes(encode_paste(&text, snap.bracketed_paste));
                 cx.notify();
@@ -386,6 +462,101 @@ impl TerminalView {
         }
 
         let snap = self.engine.snapshot();
+        self.last_cursor.set((snap.cursor.row, snap.cursor.col));
+
+        if snap.is_alt_screen() {
+            if !self.prompt_tracker.is_empty() || self.autocomplete.is_visible() {
+                self.prompt_tracker.reset();
+                self.autocomplete.clear();
+            }
+            if let Some(bytes) = encode_keystroke(&event.keystroke, snap.app_cursor_mode) {
+                self.engine.scroll_to_bottom();
+                self.send_bytes(bytes);
+                cx.notify();
+            }
+            return;
+        }
+
+        let mods = event.keystroke.modifiers;
+        let key_lower = event.keystroke.key.to_ascii_lowercase();
+
+        if self.autocomplete.is_visible() {
+            if key_lower == "escape" && !mods.control && !mods.alt && !mods.shift && !mods.platform
+            {
+                self.autocomplete.dismiss(self.prompt_tracker.buffer());
+                cx.notify();
+                return;
+            }
+            if (key_lower == "down" && !mods.control && !mods.alt && !mods.platform)
+                || (key_lower == "n" && mods.control && !mods.alt && !mods.platform)
+            {
+                self.autocomplete.select_next();
+                cx.notify();
+                return;
+            }
+            if (key_lower == "up" && !mods.control && !mods.alt && !mods.platform)
+                || (key_lower == "p" && mods.control && !mods.alt && !mods.platform)
+            {
+                self.autocomplete.select_prev();
+                cx.notify();
+                return;
+            }
+            if key_lower == "tab"
+                && !mods.control
+                && !mods.alt
+                && !mods.shift
+                && !mods.platform
+                && self.accept_selected_completion(cx)
+            {
+                return;
+            }
+        }
+
+        if key_lower == "right"
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform
+            && self
+                .autocomplete
+                .ghost_text(
+                    self.prompt_tracker.buffer(),
+                    self.prompt_tracker.cursor_byte(),
+                )
+                .is_some()
+            && self.accept_selected_completion(cx)
+        {
+            return;
+        }
+
+        let cursor_row_text = snap.line_text(snap.cursor.row);
+        let outcome = self.prompt_tracker.handle_keystroke(
+            &event.keystroke,
+            false,
+            cursor_row_text.as_deref(),
+        );
+        match outcome {
+            PromptTrackerOutcome::Updated => self.refresh_autocomplete(&snap, cx),
+            PromptTrackerOutcome::Aborted => self.autocomplete.clear(),
+            PromptTrackerOutcome::Submitted(maybe_cmd) => {
+                self.autocomplete.clear();
+                if let Some(cmd) = maybe_cmd
+                    && let Some(intel) = cx.try_global::<WorkspaceIntelligenceHandle>()
+                {
+                    intel.state.record_command(
+                        cmd,
+                        self.session_label.clone(),
+                        snap.working_dir.clone(),
+                    );
+                }
+            }
+            PromptTrackerOutcome::Ignored => {
+                if self.prompt_tracker.is_empty() || self.prompt_tracker.is_suppressed() {
+                    self.autocomplete.clear();
+                }
+            }
+        }
+
         if let Some(bytes) = encode_keystroke(&event.keystroke, snap.app_cursor_mode) {
             self.engine.scroll_to_bottom();
             self.send_bytes(bytes);
@@ -483,6 +654,13 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.engine.is_alt_screen()
+            && (self.autocomplete.is_visible() || !self.prompt_tracker.is_empty())
+        {
+            self.prompt_tracker.reset();
+            self.autocomplete.clear();
+        }
+
         let engine = Arc::clone(&self.engine);
         let transport = Arc::clone(&self.transport);
         let palette = cx
@@ -498,10 +676,128 @@ impl Render for TerminalView {
         let prepaint_glyph_cache = Rc::clone(&glyph_cache);
         let bounds_cell = Rc::clone(&self.bounds_cell);
         let cell_metrics = Rc::clone(&self.cell_metrics);
+        let last_cursor = Rc::clone(&self.last_cursor);
         let last_size = Rc::clone(&self.last_size);
+        let ghost_text = self.autocomplete.ghost_text(
+            self.prompt_tracker.buffer(),
+            self.prompt_tracker.cursor_byte(),
+        );
+
+        // Copy theme colors upfront before attaching popup listeners.
+        let theme = cx.theme();
+        let popup_bg = theme.secondary;
+        let popup_border = theme.border;
+        let popup_fg = theme.foreground;
+        let popup_muted = theme.muted_foreground;
+        let popup_accent = theme.accent;
+        let popup_accent_fg = theme.accent_foreground;
+
+        let popup_el = if self.autocomplete.is_visible() {
+            let bounds = self.bounds_cell.get();
+            let (cell_w, cell_h) = self.cell_metrics.get();
+            let (cursor_row, cursor_col) = self.last_cursor.get();
+            let cw = f32::from(cell_w).max(1.0);
+            let ch = f32::from(cell_h).max(1.0);
+            let popup_w_px = 400.0_f32;
+            let row_h_px = 24.0_f32;
+            let popup_h_px =
+                (self.autocomplete.candidates.len() as f32 * row_h_px + 28.0).min(240.0);
+            let vw = f32::from(bounds.size.width).max(popup_w_px + 16.0);
+            let vh = f32::from(bounds.size.height).max(96.0);
+            let left_px = ((cursor_col as f32) * cw).clamp(4.0, (vw - popup_w_px - 4.0).max(4.0));
+            let below_top = ((cursor_row + 1) as f32) * ch + 2.0;
+            let above_top = ((cursor_row as f32) * ch - popup_h_px - 2.0).max(4.0);
+            let top_px = if below_top + popup_h_px <= vh - 4.0 {
+                below_top
+            } else {
+                above_top
+            };
+
+            let mut panel = div()
+                .id("term-autocomplete-popup")
+                .absolute()
+                .left(px(left_px))
+                .top(px(top_px))
+                .w(px(popup_w_px))
+                .flex()
+                .flex_col()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(popup_border)
+                .bg(popup_bg)
+                .p(px(4.0))
+                .gap(px(2.0));
+
+            let selected_idx = self.autocomplete.selected_index;
+            for (idx, cand) in self.autocomplete.candidates.iter().enumerate() {
+                let is_sel = idx == selected_idx;
+                let badge = match cand.kind {
+                    CompletionKind::History => "HIST",
+                    CompletionKind::Command => "CMD",
+                    CompletionKind::Subcommand => "SUB",
+                    CompletionKind::Flag => "FLAG",
+                };
+                let row_bg = if is_sel { popup_accent } else { popup_bg };
+                let title_color = if is_sel { popup_accent_fg } else { popup_fg };
+
+                panel = panel.child(
+                    div()
+                        .id(("term-ac-item", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(row_bg)
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.accept_completion_at(idx, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .overflow_hidden()
+                                .child(div().text_xs().text_color(popup_accent_fg).child(badge))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(title_color)
+                                        .child(cand.text.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(popup_muted)
+                                .overflow_hidden()
+                                .child(cand.description.clone()),
+                        ),
+                );
+            }
+
+            panel = panel.child(
+                div()
+                    .px(px(6.0))
+                    .pt(px(2.0))
+                    .border_t_1()
+                    .border_color(popup_border)
+                    .text_xs()
+                    .text_color(popup_muted)
+                    .child("Tab accept  ·  ↑↓ select  ·  Esc dismiss"),
+            );
+            Some(panel)
+        } else {
+            None
+        };
 
         div()
             .id("terminal-view")
+            .relative()
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
@@ -558,8 +854,10 @@ impl Render for TerminalView {
                             .borrow_mut()
                             .ensure_scale(font_size_px, window.scale_factor());
 
+                        let snapshot = engine.snapshot();
+                        last_cursor.set((snapshot.cursor.row, snapshot.cursor.col));
                         TerminalPrepaintState {
-                            snapshot: engine.snapshot(),
+                            snapshot,
                             cell_width,
                             cell_height,
                         }
@@ -696,11 +994,47 @@ impl Render for TerminalView {
                                 }
                                 CursorShape::Hidden => {}
                             }
+
+                            if let Some(ghost) = ghost_text.as_deref()
+                                && !snapshot.is_alt_screen()
+                                && snapshot.cursor.col < snapshot.cols
+                            {
+                                let remaining_cols =
+                                    snapshot.cols.saturating_sub(snapshot.cursor.col);
+                                let clipped: String = ghost.chars().take(remaining_cols).collect();
+                                if !clipped.is_empty() {
+                                    let mut ghost_fg = palette.foreground;
+                                    ghost_fg.a = 0.42;
+                                    let run = TextRun {
+                                        len: clipped.len(),
+                                        font: base_font.clone(),
+                                        color: ghost_fg,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        clipped.into(),
+                                        font_size,
+                                        &[run],
+                                        None,
+                                    );
+                                    let _ = shaped.paint(
+                                        point(cursor_x, cursor_y),
+                                        cell_height,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
                         }
                     },
                 )
                 .size_full(),
             )
+            .children(popup_el)
     }
 }
 

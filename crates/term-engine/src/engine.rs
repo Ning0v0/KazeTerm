@@ -291,6 +291,11 @@ impl TerminalEngine {
         self.cwd_generation.load(Ordering::Acquire)
     }
 
+    /// Return `true` when the terminal is currently in Alternate Screen buffer mode (`?1049h`).
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
+    }
+
     /// Drain pending terminal query replies (e.g., DSR `\x1b[row;colR`) to write back to the PTY.
     pub fn drain_pty_writes(&self) -> Vec<String> {
         self.events.drain_pty_writes()
@@ -618,5 +623,20 @@ mod tests {
         let snap = engine.snapshot();
         assert_eq!(snap.working_dir.as_deref(), Some("/srv/app v2"));
         assert_eq!(snap.line_text(0).as_deref(), Some("ready$"));
+    }
+
+    #[test]
+    fn alt_screen_mode_transitions_on_decset_1049() {
+        let engine = make_engine(40, 6);
+        assert!(!engine.is_alt_screen());
+        assert!(!engine.snapshot().is_alt_screen());
+
+        engine.feed_bytes(b"\x1b[?1049hvim buffer");
+        assert!(engine.is_alt_screen());
+        assert!(engine.snapshot().is_alt_screen());
+
+        engine.feed_bytes(b"\x1b[?1049l");
+        assert!(!engine.is_alt_screen());
+        assert!(!engine.snapshot().is_alt_screen());
     }
 }

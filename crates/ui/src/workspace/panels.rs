@@ -146,9 +146,10 @@ impl TerminalPanel {
         let content = match LocalPtyTransport::spawn(LocalPtyConfig::default()) {
             Ok((pty, events)) => {
                 let transport = Arc::new(pty);
-                TerminalPanelContent::Live(
-                    cx.new(|cx| TerminalView::new(engine, transport, events, cx)),
-                )
+                TerminalPanelContent::Live(cx.new(|cx| {
+                    TerminalView::new(engine, transport, events, cx)
+                        .with_session_label(resolved_title.clone())
+                }))
             }
             Err(err) => TerminalPanelContent::Error(SharedString::from(format!(
                 "Failed to launch local shell: {err}"
@@ -181,7 +182,10 @@ impl TerminalPanel {
             title
         };
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
-        let view = cx.new(|cx| TerminalView::new(engine, transport, events, cx));
+        let view = cx.new(|cx| {
+            TerminalView::new(engine, transport, events, cx)
+                .with_session_label(resolved_title.clone())
+        });
         Self {
             session_id,
             title: SharedString::from(resolved_title),
@@ -226,8 +230,11 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
-        let view =
-            cx.new(|cx| TerminalView::new(Arc::clone(&engine), Arc::clone(&transport), events, cx));
+        let panel_title = self.title.to_string();
+        let view = cx.new(|cx| {
+            TerminalView::new(Arc::clone(&engine), Arc::clone(&transport), events, cx)
+                .with_session_label(panel_title)
+        });
         let fh = view.read(cx).focus_handle().clone();
         self.content = TerminalPanelContent::Live(view);
         if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
