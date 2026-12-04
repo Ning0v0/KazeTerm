@@ -1,8 +1,10 @@
 //! Cross-platform local pseudo-terminal transport backed by `portable-pty`.
 
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     io::{ErrorKind, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
