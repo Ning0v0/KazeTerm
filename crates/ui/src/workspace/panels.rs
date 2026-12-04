@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use core_types::{SessionId, TabColor, new_session_id};
+use core_types::{SessionId, SessionTransport, TabColor, new_session_id};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Window,
@@ -16,7 +16,7 @@ use gpui_kit::{
     },
     div, px,
 };
-use protocol::{LocalPtyConfig, LocalPtyTransport};
+use protocol::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
 use serde::{Deserialize, Serialize};
 use term_engine::{TerminalConfig, TerminalEngine};
 
@@ -26,6 +26,7 @@ use crate::workspace::layout::{
     PANEL_OUTLINE, PANEL_QUICK_BAR, PANEL_SENDER, PANEL_SESSIONS, PANEL_SFTP, PANEL_TERMINAL,
     PANEL_TRANSFERS,
 };
+use crate::workspace::session_manager::SessionManagerPanel;
 
 /// Blue tab accent complementing [`TabColor::PROD_RED`], [`TabColor::STAGING_YELLOW`],
 /// and [`TabColor::DEV_GREEN`].
@@ -95,14 +96,21 @@ fn next_default_terminal_title() -> String {
     format!("Local Shell {seq}")
 }
 
+enum TerminalPanelContent {
+    Connecting(SharedString),
+    Live(Entity<TerminalView>),
+    Error(SharedString),
+}
+
 /// Dockable center-area panel hosting one live GPU-accelerated [`TerminalView`] session.
 pub struct TerminalPanel {
     session_id: SessionId,
     title: SharedString,
     tab_color: Option<TabColor>,
     is_active: bool,
+    closed: bool,
     focus_handle: FocusHandle,
-    terminal: Result<Entity<TerminalView>, String>,
+    content: TerminalPanelContent,
 }
 
 impl TerminalPanel {
@@ -117,18 +125,31 @@ impl TerminalPanel {
         tab_color: Option<TabColor>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let session_id = new_session_id();
+        Self::spawn_local_for_session(new_session_id(), title, tab_color, cx)
+    }
+
+    /// Spawn a live local PTY session bound to an explicit [`SessionId`] and optional [`TabColor`].
+    pub fn spawn_local_for_session(
+        session_id: SessionId,
+        title: Option<String>,
+        tab_color: Option<TabColor>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let resolved_title = title
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(next_default_terminal_title);
 
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
-        let terminal = match LocalPtyTransport::spawn(LocalPtyConfig::default()) {
+        let content = match LocalPtyTransport::spawn(LocalPtyConfig::default()) {
             Ok((pty, events)) => {
                 let transport = Arc::new(pty);
-                Ok(cx.new(|cx| TerminalView::new(engine, transport, events, cx)))
+                TerminalPanelContent::Live(
+                    cx.new(|cx| TerminalView::new(engine, transport, events, cx)),
+                )
             }
-            Err(err) => Err(format!("Failed to launch local shell: {err}")),
+            Err(err) => TerminalPanelContent::Error(SharedString::from(format!(
+                "Failed to launch local shell: {err}"
+            ))),
         };
 
         Self {
@@ -136,9 +157,93 @@ impl TerminalPanel {
             title: SharedString::from(resolved_title),
             tab_color,
             is_active: false,
+            closed: false,
             focus_handle: cx.focus_handle(),
-            terminal,
+            content,
         }
+    }
+
+    /// Construct a [`TerminalPanel`] already backed by an established transport and event stream.
+    pub fn from_connected_session(
+        session_id: SessionId,
+        title: String,
+        tab_color: Option<TabColor>,
+        transport: Arc<dyn SessionTransport>,
+        events: SessionEventReceiver,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let resolved_title = if title.trim().is_empty() {
+            next_default_terminal_title()
+        } else {
+            title
+        };
+        let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
+        let view = cx.new(|cx| TerminalView::new(engine, transport, events, cx));
+        Self {
+            session_id,
+            title: SharedString::from(resolved_title),
+            tab_color,
+            is_active: false,
+            closed: false,
+            focus_handle: cx.focus_handle(),
+            content: TerminalPanelContent::Live(view),
+        }
+    }
+
+    /// Construct a [`TerminalPanel`] displaying a non-blocking connecting placeholder until SSH finishes.
+    pub fn connecting(
+        session_id: SessionId,
+        title: String,
+        tab_color: Option<TabColor>,
+        status_detail: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let resolved_title = if title.trim().is_empty() {
+            "Connecting...".to_owned()
+        } else {
+            title
+        };
+        Self {
+            session_id,
+            title: SharedString::from(resolved_title),
+            tab_color,
+            is_active: false,
+            closed: false,
+            focus_handle: cx.focus_handle(),
+            content: TerminalPanelContent::Connecting(status_detail.into()),
+        }
+    }
+
+    /// Attach a connected transport to a pending connecting panel and focus the terminal if active.
+    pub fn attach_connected_session(
+        &mut self,
+        transport: Arc<dyn SessionTransport>,
+        events: SessionEventReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
+        let view = cx.new(|cx| TerminalView::new(engine, transport, events, cx));
+        let fh = view.read(cx).focus_handle().clone();
+        self.content = TerminalPanelContent::Live(view);
+        if self.is_active {
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    /// Transition this panel to an actionable error message if session startup fails.
+    pub fn set_connection_error(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.content = TerminalPanelContent::Error(message.into());
+        cx.notify();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub fn session_id(&self) -> SessionId {
@@ -167,17 +272,17 @@ impl TerminalPanel {
     }
 
     pub fn grid_size(&self, cx: &App) -> Option<(usize, usize)> {
-        self.terminal
-            .as_ref()
-            .ok()
-            .map(|view| view.read(cx).grid_size())
+        match &self.content {
+            TerminalPanelContent::Live(view) => Some(view.read(cx).grid_size()),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
     }
 
     pub fn terminal_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
-        self.terminal
-            .as_ref()
-            .ok()
-            .map(|view| view.read(cx).focus_handle().clone())
+        match &self.content {
+            TerminalPanelContent::Live(view) => Some(view.read(cx).focus_handle().clone()),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
     }
 }
 
@@ -185,9 +290,11 @@ impl EventEmitter<PanelEvent> for TerminalPanel {}
 
 impl Focusable for TerminalPanel {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match &self.terminal {
-            Ok(view) => view.read(cx).focus_handle().clone(),
-            Err(_) => self.focus_handle.clone(),
+        match &self.content {
+            TerminalPanelContent::Live(view) => view.read(cx).focus_handle().clone(),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => {
+                self.focus_handle.clone()
+            }
         }
     }
 }
@@ -207,7 +314,7 @@ impl BasePanel for TerminalPanel {
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_active = active;
-        if active && let Ok(view) = &self.terminal {
+        if active && let TerminalPanelContent::Live(view) = &self.content {
             let fh = view.read(cx).focus_handle().clone();
             window.focus(&fh, cx);
         }
@@ -215,7 +322,8 @@ impl BasePanel for TerminalPanel {
     }
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(view) = &self.terminal {
+        self.closed = true;
+        if let TerminalPanelContent::Live(view) = &self.content {
             view.read(cx).close_transport();
         }
     }
@@ -270,18 +378,55 @@ impl Panel for TerminalPanel {
 
 impl Render for TerminalPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match &self.terminal {
-            Ok(view) => div().size_full().overflow_hidden().child(view.clone()),
-            Err(message) => {
+        match &self.content {
+            TerminalPanelContent::Live(view) => {
+                div().size_full().overflow_hidden().child(view.clone())
+            }
+            TerminalPanelContent::Connecting(detail) => {
                 let theme = cx.theme();
                 div()
                     .size_full()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(message.clone())
+                    .gap(px(6.0))
+                    .p(px(16.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(self.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(detail.clone()),
+                    )
+            }
+            TerminalPanelContent::Error(message) => {
+                let theme = cx.theme();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .p(px(16.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .child(format!("Connection failed: {}", self.title)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(message.clone()),
+                    )
             }
         }
     }
@@ -345,14 +490,6 @@ macro_rules! define_placeholder_panel {
         }
     };
 }
-
-define_placeholder_panel!(
-    SessionManagerPanel,
-    PANEL_SESSIONS,
-    "Sessions",
-    "Encrypted Session Tree (M3 Task 3)",
-    "Saved SSH profiles, folders, tags, and OpenSSH/PuTTY/Xshell imports will appear here."
-);
 
 define_placeholder_panel!(
     SftpExplorerPanel,
@@ -435,8 +572,8 @@ pub fn register_workspace_panels(cx: &mut App) {
         let (title, tab_color) = persisted_terminal_payload(&ctx);
         panel_handle(cx.new(|cx| TerminalPanel::spawn_local_with_color(title, tab_color, cx)))
     });
-    register_panel(cx, PANEL_SESSIONS, |_ctx, _window, cx| {
-        panel_handle(cx.new(SessionManagerPanel::new))
+    register_panel(cx, PANEL_SESSIONS, |_ctx, window, cx| {
+        panel_handle(cx.new(|cx| SessionManagerPanel::new(window, cx)))
     });
     register_panel(cx, PANEL_SFTP, |_ctx, _window, cx| {
         panel_handle(cx.new(SftpExplorerPanel::new))

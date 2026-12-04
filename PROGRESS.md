@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M3 in progress (Tasks 1–2 complete: 5-region IDE Dock workspace, multi-theme engine, tab group coloring, pane splits, and integrated TitleBar)
+* **Current Stage**: M3 in progress (Tasks 1–3 complete: 5-region IDE Dock workspace, multi-theme engine, tab group coloring, pane splits, integrated TitleBar, and live `VaultStore` Session Manager)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -31,7 +31,7 @@
 
 * [x] Integrate the `gpui-component` Dock system to construct a collapsible, draggable, serializable 5-zone layout (left/center/right/bottom).
 * [x] Implement tab group coloring, nested multi-pane splitting, frameless titlebar, and built-in themes (Dark / Light / Dracula / OneDark).
-* [ ] Implement the left Session Manager tree panel (add/edit/drag categorization/live filter search) and double-click to connect.
+* [x] Implement the left Session Manager tree panel (add/edit/drag categorization/live filter search) and double-click to connect.
 * [ ] Implement a global keybinding dispatcher (supporting export/customization) and Command Palette.
 * [ ] Add PuTTY and Xshell configuration importers.
 
@@ -274,3 +274,18 @@
   * Bound GPUI actions (`NewLocalTab`, `SplitRight`, `SplitDown`, `CycleTabColor`, `CycleTheme`) and platform shortcuts (`cmd-t`/`cmd-d`/`cmd-shift-d` on macOS; `ctrl-shift-t`/`ctrl-shift-d`/`ctrl-shift-e` on Windows/Linux). Updated `render_status_bar` to consume `theme.status_bar` and `theme.status_bar_border`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`73` non-ignored tests passing including `3` new tests covering the 4 built-in theme specs/contrast, `AppSettingsStore` round-trip/fallback, and `TerminalPanel` `title` + `TabColor` persistence/legacy default), `bash scripts/ci/pure-rust-policy.sh`, `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
 * Next task (**M3 Task 3**): Implement the live left Session Manager tree panel backed by `VaultStore` (master-password unlock/init prompt, folder/tag search filter, add/edit/clone/delete session modals, and double-click to spawn `SshTransport` / `LocalPtyTransport` tabs).
+
+### 2026-12-04 — M3 Task 3: Live Left-Dock Session Manager Backed by `VaultStore` (`crates/ui`)
+* Zero new crate dependencies & DAG isolation: reused `vault::VaultStore`, `protocol::{SshTransport, LocalPtyTransport}`, and `gpui-kit` `Input`/`InputState`/`Button` strictly inside Layer 3 (`crates/ui`); normal `[dependencies]` remain free of `russh`, lower layers remain free of `gpui*`, `apps/desktop -- --smoke-check` remains disk-free, and `unsafe_code = "deny"` holds.
+* Headless launch & ProxyJump resolver (`crates/ui/src/workspace/session_launcher.rs`, re-exported from `crates/ui/src/lib.rs`):
+  * Added `default_vault_path()` (`default_config_dir().join("vault.redb")`), `default_openssh_config_path()` (`~/.ssh/config`), `LaunchError`, `SshLaunchPlan` (custom redacted `Debug`), and `resolve_ssh_launch_plan(vault, session_id)`.
+  * Resolves recursive `jump_hosts` chains in outer-to-inner order (`hop[0] -> ... -> hop[N-1] -> target`) with cycle detection (`JumpCycle`), missing hop detection (`MissingJumpHost`), locked vault gating (`VaultLocked` for stored password/public-key credentials while still permitting `AuthMethod::Agent` and uninitialized public keys), and `$USER`/`$USERNAME` fallback.
+* Live Session Manager panel & single-store sharing (`crates/ui/src/workspace/session_manager.rs`):
+  * Added GPUI `Global` `WorkspaceVaultHandle` installed by `WorkspaceView::new_with_stores` before `DockArea::load` so only one `VaultStore` opens `vault.redb` (preventing `redb` duplicate-lock errors and surviving `Reset Layout`).
+  * Added pure headless-testable helpers `SessionTreeRow`, `flatten_session_tree`, `collect_all_tags`, `build_session_rows`, and `parse_tags_csv`.
+  * Replaced the `PANEL_SESSIONS` (`"kazeterm.sessions"`) placeholder with live `SessionManagerPanel`: vault status badge + masked init/unlock/lock drawer (immediately clearing password inputs after submit/lock), instant search bar + clickable tag chips, OpenSSH `~/.ssh/config` importer (`Import SSH` showing `ImportReport` summary/warnings), inline Session Create/Edit form (`Name`, `Folder`, `Protocol`, `Host`, `Port`, `Username`, `AuthMethod`, `IdentityFile`, masked `Secret`, `TabColor`, `Tags`, `JumpHost`, `ForwardAgent`, `KeepAlive`), folder Create/Rename/Move/Delete actions, clone & delete (clearing `vault_secrets` when unlocked), and double-click (`click_count >= 2`) or `Go` launch.
+* Non-blocking async SSH `TerminalPanel` integration (`crates/ui/src/workspace/panels.rs`, `crates/ui/src/workspace/mod.rs`):
+  * Extended `TerminalPanel` with `TerminalPanelContent::{Connecting, Live, Error}`, `spawn_local_for_session`, `from_connected_session`, `connecting`, `attach_connected_session`, `set_connection_error`, and `is_closed`.
+  * Implemented `WorkspaceView::launch_session`: launches `LocalPtyTransport` directly or opens an immediate `Connecting` tab for `ProtocolKind::Ssh`, runs `SshTransport::connect_via_jump_chain` + configured `PortForwardRule`s on the background Tokio pool (`tokio_handle()`), attaches the live `TerminalView` on completion (or closes the transport cleanly if the tab was already closed), and renders actionable errors in-tab on failure.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`82` non-ignored tests passing including `9` new `crates/ui` unit tests: `6` in `session_launcher::tests` covering `default_vault_path`, password/key `Debug` redaction, multi-hop jump order, `VaultLocked` vs `Agent`, missing hop, and direct/indirect `JumpCycle`, plus `3` in `session_manager::tests` covering nested tree flattening/collapse, live search/tag filtering, and tag parsing; `1` explicit `#[ignore]` 100 MiB stress test), `bash scripts/ci/pure-rust-policy.sh` (`3056` target-crate entries), `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
+* Next task (**M3 Task 4**): Implement a global keybinding dispatcher (supporting export/customization) and Command Palette.

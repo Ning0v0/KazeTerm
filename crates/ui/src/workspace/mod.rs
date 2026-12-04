@@ -2,13 +2,16 @@
 
 pub mod layout;
 pub mod panels;
+pub mod session_launcher;
+pub mod session_manager;
 pub mod status_bar;
 pub mod titlebar;
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
-use core_types::TabColor;
+use core_types::{ProtocolKind, SessionId, SessionTransport, TabColor};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Task, Window,
@@ -18,13 +21,18 @@ use gpui_kit::{
     },
     div,
 };
+use protocol::SshTransport;
+use vault::VaultStore;
 
 use self::layout::{
     DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_dock_area_state,
 };
 use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels};
+use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
+use self::session_manager::WorkspaceVaultHandle;
 use self::status_bar::{StatusBarSnapshot, render_status_bar};
 use self::titlebar::{TitleBarState, render_workspace_titlebar};
+use crate::terminal_view::tokio_handle;
 use crate::theme::{AppSettings, AppSettingsStore, ThemeId, apply_theme};
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -46,6 +54,7 @@ pub struct WorkspaceView {
     _dock_skin: Rc<DockSkin>,
     layout_store: WorkspaceLayoutStore,
     settings_store: AppSettingsStore,
+    vault: Result<Arc<VaultStore>, String>,
     active_theme: ThemeId,
     _subscriptions: Vec<Subscription>,
     save_task: Option<Task<()>>,
@@ -72,6 +81,15 @@ impl WorkspaceView {
         let settings = settings_store.load_or_default();
         let active_theme = settings.theme;
         apply_theme(active_theme, cx);
+
+        let vault = VaultStore::open(default_vault_path())
+            .map(Arc::new)
+            .map_err(|err| format!("Failed to open session vault: {err}"));
+        let workspace_weak = cx.entity().downgrade();
+        cx.set_global(WorkspaceVaultHandle {
+            store: vault.clone(),
+            workspace: workspace_weak,
+        });
 
         register_workspace_panels(cx);
 
@@ -118,6 +136,7 @@ impl WorkspaceView {
             _dock_skin: dock_skin,
             layout_store,
             settings_store,
+            vault,
             active_theme,
             _subscriptions: vec![sub],
             save_task: None,
@@ -143,6 +162,155 @@ impl WorkspaceView {
             window.focus(&fh, cx);
         }
         cx.notify();
+    }
+
+    /// Launch a saved session profile (`LocalPty` or `Ssh` including `ProxyJump`) into Center dock.
+    pub fn launch_session(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let store = self.vault.as_ref().map_err(Clone::clone)?;
+        let profile = store
+            .get_session(session_id)
+            .map_err(|err| format!("Failed to read session: {err}"))?
+            .ok_or_else(|| format!("Session {session_id} no longer exists."))?;
+
+        match profile.protocol {
+            ProtocolKind::LocalPty => {
+                let panel = cx.new(|cx| {
+                    TerminalPanel::spawn_local_for_session(
+                        profile.id,
+                        Some(profile.name),
+                        profile.tab_color,
+                        cx,
+                    )
+                });
+                let focus = panel.read(cx).terminal_focus_handle(cx);
+                self.dock_area.update(cx, |area, cx| {
+                    area.add_panel_view(
+                        into_dock_panel(panel),
+                        DockPlacement::Center,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+                if let Some(fh) = focus {
+                    window.focus(&fh, cx);
+                }
+                cx.notify();
+                Ok(())
+            }
+            ProtocolKind::Ssh => {
+                let plan =
+                    resolve_ssh_launch_plan(store, session_id).map_err(|err| err.to_string())?;
+                let status_detail = if plan.jump_hops.is_empty() {
+                    format!(
+                        "Connecting to {}@{}:{}...",
+                        plan.target.username, plan.target.host, plan.target.port
+                    )
+                } else {
+                    format!(
+                        "Connecting via {} jump hop(s) to {}@{}:{}...",
+                        plan.jump_hops.len(),
+                        plan.target.username,
+                        plan.target.host,
+                        plan.target.port
+                    )
+                };
+
+                let panel = cx.new(|cx| {
+                    TerminalPanel::connecting(
+                        plan.session_id,
+                        plan.title.clone(),
+                        plan.tab_color,
+                        status_detail,
+                        cx,
+                    )
+                });
+                let panel_weak = panel.downgrade();
+
+                self.dock_area.update(cx, |area, cx| {
+                    area.add_panel_view(
+                        into_dock_panel(panel),
+                        DockPlacement::Center,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+
+                let join_handle = tokio_handle().spawn(async move {
+                    let (transport, events) =
+                        SshTransport::connect_via_jump_chain(plan.jump_hops, plan.target)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    for rule in plan.port_forwards {
+                        if let Err(err) = transport.start_port_forward(rule).await {
+                            let _ = transport.close().await;
+                            return Err(format!("Port forward setup failed: {err}"));
+                        }
+                    }
+                    Ok::<_, String>((Arc::new(transport) as Arc<dyn SessionTransport>, events))
+                });
+
+                cx.spawn_in(window, async move |_this, cx| match join_handle.await {
+                    Ok(Ok((transport, events))) => {
+                        let mut close_transport: Option<Arc<dyn SessionTransport>> = None;
+                        let _ = cx.update(|window, cx| {
+                            if let Some(panel) = panel_weak.upgrade() {
+                                if panel.read(cx).is_closed() {
+                                    close_transport = Some(transport);
+                                } else {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.attach_connected_session(
+                                            transport, events, window, cx,
+                                        );
+                                    });
+                                }
+                            } else {
+                                close_transport = Some(transport);
+                            }
+                        });
+                        if let Some(transport) = close_transport {
+                            tokio_handle().spawn(async move {
+                                let _ = transport.close().await;
+                            });
+                        }
+                    }
+                    Ok(Err(err_msg)) => {
+                        let _ = cx.update(|_window, cx| {
+                            if let Some(panel) = panel_weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.set_connection_error(err_msg, cx);
+                                });
+                            }
+                        });
+                    }
+                    Err(join_err) => {
+                        let _ = cx.update(|_window, cx| {
+                            if let Some(panel) = panel_weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.set_connection_error(
+                                        format!("SSH connection task panicked: {join_err}"),
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+
+                Ok(())
+            }
+            other => Err(format!(
+                "Protocol {other:?} transport will be added in a future milestone."
+            )),
+        }
     }
 
     /// Split the active center terminal pane horizontally (`Placement::Right`) or vertically (`Placement::Bottom`).

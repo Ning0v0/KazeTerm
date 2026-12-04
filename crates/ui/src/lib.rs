@@ -23,6 +23,8 @@ pub use workspace::{
         ALL_PANEL_DESCRIPTORS, PanelDescriptor, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore,
         default_dock_area_state,
     },
+    session_launcher::{LaunchError, SshLaunchPlan, default_vault_path, resolve_ssh_launch_plan},
+    session_manager::{SessionManagerPanel, SessionTreeRow},
 };
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).
