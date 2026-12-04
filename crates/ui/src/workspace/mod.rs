@@ -6,6 +6,7 @@ pub mod layout;
 pub mod outline_panel;
 pub mod panels;
 pub mod remote_edit;
+pub mod sender_panel;
 pub mod session_launcher;
 pub mod session_manager;
 pub mod sftp_explorer;
@@ -16,12 +17,12 @@ pub mod transfer_manager;
 pub mod transfer_queue;
 
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use core_types::{ProtocolKind, SessionId, SessionTransport, TabColor};
+use core_types::{Bytes, ProtocolKind, SessionId, SessionTransport, TabColor};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, Global, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Task, Window,
     component::{
         ActiveTheme as _, Placement,
@@ -30,6 +31,7 @@ use gpui_kit::{
     div,
 };
 use protocol::SshTransport;
+use term_engine::HighlightEngine;
 use vault::VaultStore;
 
 pub use self::command_palette::{
@@ -45,6 +47,7 @@ use self::layout::{
 };
 use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels};
 use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
+use self::sender_panel::{BroadcastTargetInfo, SendTarget, resolve_broadcast_targets};
 use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
 use self::session_manager::{SessionManagerPanel, WorkspaceVaultHandle};
 use self::sftp_explorer::{ActiveSftpContext, WorkspaceSftpHandle};
@@ -63,6 +66,13 @@ use crate::theme::{AppSettings, AppSettingsStore, ThemeId, apply_theme};
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// GPUI global providing shared read/write access to the terminal [`HighlightEngine`].
+pub(crate) struct WorkspaceHighlightHandle {
+    pub engine: Arc<RwLock<HighlightEngine>>,
+}
+
+impl Global for WorkspaceHighlightHandle {}
+
 /// Main IDE workspace view coordinating integrated [`TitleBar`], 5-region [`DockArea`], and status bar.
 pub struct WorkspaceView {
     dock_area: Entity<DockArea>,
@@ -75,6 +85,7 @@ pub struct WorkspaceView {
     transfer_manager: Arc<TransferManager>,
     _remote_edit_manager: Arc<RemoteEditManager>,
     intelligence: Arc<WorkspaceIntelligence>,
+    highlight_engine: Arc<RwLock<HighlightEngine>>,
     active_theme: ThemeId,
     palette: Option<Entity<CommandPaletteOverlay>>,
     _subscriptions: Vec<Subscription>,
@@ -117,6 +128,9 @@ impl WorkspaceView {
         let remote_edit_manager = RemoteEditManager::with_default_runtime();
         let intelligence = WorkspaceIntelligence::new(settings.autocomplete_enabled);
         intelligence.configure_settings(settings.autocomplete_enabled, settings_store.clone());
+        let mut hl = HighlightEngine::with_defaults();
+        hl.set_enabled(settings.keyword_highlighting_enabled);
+        let highlight_engine = Arc::new(RwLock::new(hl));
         let workspace_weak = cx.entity().downgrade();
         cx.set_global(WorkspaceVaultHandle {
             store: vault.clone(),
@@ -134,6 +148,9 @@ impl WorkspaceView {
         cx.set_global(WorkspaceIntelligenceHandle {
             state: Arc::clone(&intelligence),
             workspace: workspace_weak,
+        });
+        cx.set_global(WorkspaceHighlightHandle {
+            engine: Arc::clone(&highlight_engine),
         });
 
         register_workspace_panels(cx);
@@ -210,6 +227,7 @@ impl WorkspaceView {
             transfer_manager,
             _remote_edit_manager: remote_edit_manager,
             intelligence,
+            highlight_engine,
             active_theme,
             palette: None,
             _subscriptions: vec![sub],
@@ -458,6 +476,7 @@ impl WorkspaceView {
             theme: theme_id,
             sftp_follow_cwd: self.sftp_ctx.follow_cwd(),
             autocomplete_enabled: self.intelligence.autocomplete_enabled(),
+            keyword_highlighting_enabled: self.keyword_highlighting_enabled(),
         });
         cx.notify();
     }
@@ -618,6 +637,111 @@ impl WorkspaceView {
             cx.notify();
         }
         changed
+    }
+
+    /// Return whether viewport Regex keyword highlighting is currently enabled.
+    pub fn keyword_highlighting_enabled(&self) -> bool {
+        self.highlight_engine
+            .read()
+            .map(|hl| hl.is_enabled())
+            .unwrap_or(true)
+    }
+
+    /// Toggle viewport Regex keyword highlighting and persist to `settings.json`.
+    pub fn toggle_keyword_highlighting(&mut self, cx: &mut Context<Self>) -> bool {
+        let next = self
+            .highlight_engine
+            .write()
+            .expect("highlight write lock")
+            .toggle_enabled();
+        let mut settings = self.settings_store.load_or_default();
+        settings.keyword_highlighting_enabled = next;
+        let _ = self.settings_store.save(&settings);
+        cx.notify();
+        next
+    }
+
+    /// Count connected broadcast targets across `CurrentTab`, `SameGroup`, and `AllTabs`.
+    pub fn broadcast_target_counts(&self, cx: &App) -> (usize, usize, usize, Option<TabColor>) {
+        let panels = self.center_terminals(cx);
+        let tabs: Vec<BroadcastTargetInfo> = panels
+            .iter()
+            .map(|panel| {
+                let p = panel.read(cx);
+                BroadcastTargetInfo {
+                    session_id: p.session_id(),
+                    tab_color: p.tab_color(),
+                    is_active: p.is_active(),
+                    is_connected: p.transport(cx).is_some(),
+                }
+            })
+            .collect();
+        let active_color = tabs
+            .iter()
+            .find(|t| t.is_active)
+            .or_else(|| tabs.first())
+            .and_then(|t| t.tab_color);
+        (
+            resolve_broadcast_targets(&tabs, SendTarget::CurrentTab).len(),
+            resolve_broadcast_targets(&tabs, SendTarget::SameGroup).len(),
+            resolve_broadcast_targets(&tabs, SendTarget::AllTabs).len(),
+            active_color,
+        )
+    }
+
+    /// Dispatch raw command `bytes` to all connected tabs matching `target`, returning count sent.
+    pub fn broadcast_input(
+        &mut self,
+        target: SendTarget,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let panels = self.center_terminals(cx);
+        let tabs: Vec<BroadcastTargetInfo> = panels
+            .iter()
+            .map(|panel| {
+                let p = panel.read(cx);
+                BroadcastTargetInfo {
+                    session_id: p.session_id(),
+                    tab_color: p.tab_color(),
+                    is_active: p.is_active(),
+                    is_connected: p.transport(cx).is_some(),
+                }
+            })
+            .collect();
+
+        let target_ids = resolve_broadcast_targets(&tabs, target);
+        let payload = Bytes::from(bytes);
+        let mut sent = 0usize;
+
+        for panel in panels {
+            let sid = panel.read(cx).session_id();
+            if !target_ids.contains(&sid) {
+                continue;
+            }
+            let (transport, engine) = {
+                let p = panel.read(cx);
+                (p.transport(cx), p.engine(cx))
+            };
+            let Some(transport) = transport else {
+                continue;
+            };
+            if let Some(engine) = engine {
+                engine.scroll_to_bottom();
+            }
+            let chunk = payload.clone();
+            tokio_handle().spawn(async move {
+                let _ = transport.send_input(chunk).await;
+            });
+            sent += 1;
+        }
+        if sent > 0 {
+            cx.notify();
+        }
+        sent
     }
 
     /// Dispatch `command` (optionally executing with `\r`) into the active center terminal tab.
@@ -948,6 +1072,7 @@ impl Render for WorkspaceView {
             right_open,
             bottom_open,
             autocomplete_enabled: self.intelligence.autocomplete_enabled(),
+            keyword_highlighting_enabled: self.keyword_highlighting_enabled(),
             remote_metrics,
         };
 

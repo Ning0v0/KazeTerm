@@ -161,6 +161,11 @@ impl CellFlags {
         self.contains(Self::BOLD)
     }
 
+    /// Return a copy of these flags with `BOLD` enabled.
+    pub const fn with_bold(self) -> Self {
+        Self(self.0 | Self::BOLD.0)
+    }
+
     pub const fn is_italic(self) -> bool {
         self.contains(Self::ITALIC)
     }

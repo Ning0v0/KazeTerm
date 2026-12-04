@@ -7814,6 +7814,7 @@ dependencies = [
  "alacritty_terminal",
  "core-types",
  "parking_lot",
+ "regex",
 ]
 
 [[package]]

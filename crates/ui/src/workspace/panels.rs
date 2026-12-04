@@ -28,6 +28,7 @@ use crate::workspace::layout::{
 };
 use crate::workspace::outline_panel::HistoryOutlinePanel;
 use crate::workspace::remote_edit::WorkspaceRemoteEditHandle;
+use crate::workspace::sender_panel::SenderPanel;
 use crate::workspace::session_manager::SessionManagerPanel;
 use crate::workspace::sftp_explorer::{SftpExplorerPanel, WorkspaceSftpHandle};
 use crate::workspace::snippets_panel::SnippetsPanel;
@@ -557,101 +558,6 @@ impl Render for TerminalPanel {
     }
 }
 
-macro_rules! define_placeholder_panel {
-    ($struct_name:ident, $panel_name:expr, $title:expr, $subtitle:expr, $detail:expr) => {
-        /// Placeholder dockable panel prepared for upcoming M3/M4/M5 feature integration.
-        pub struct $struct_name {
-            focus_handle: FocusHandle,
-        }
-
-        impl $struct_name {
-            pub fn new(cx: &mut Context<Self>) -> Self {
-                Self {
-                    focus_handle: cx.focus_handle(),
-                }
-            }
-        }
-
-        impl EventEmitter<PanelEvent> for $struct_name {}
-
-        impl Focusable for $struct_name {
-            fn focus_handle(&self, _cx: &App) -> FocusHandle {
-                self.focus_handle.clone()
-            }
-        }
-
-        impl BasePanel for $struct_name {
-            fn panel_name(&self) -> &'static str {
-                $panel_name
-            }
-
-            fn closable(&self, _cx: &App) -> bool {
-                false
-            }
-
-            fn zoomable(&self, _cx: &App) -> bool {
-                false
-            }
-        }
-
-        impl Panel for $struct_name {
-            fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-                Some(SharedString::from($title))
-            }
-
-            fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-                $title
-            }
-
-            fn inner_padding(&self, _cx: &App) -> bool {
-                true
-            }
-        }
-
-        impl Render for $struct_name {
-            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                render_placeholder_body($title, $subtitle, $detail, cx)
-            }
-        }
-    };
-}
-
-define_placeholder_panel!(
-    SenderPanel,
-    PANEL_SENDER,
-    "Sender",
-    "Multi-Line Command Sender (M5)",
-    "Compose multi-line commands targeting Current Tab, Tab Group, or Broadcast All."
-);
-
-fn render_placeholder_body(
-    title: &'static str,
-    subtitle: &'static str,
-    detail: &'static str,
-    cx: &App,
-) -> gpui_kit::Div {
-    let theme = cx.theme();
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(12.0))
-        .child(div().text_sm().text_color(theme.foreground).child(title))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.accent_foreground)
-                .child(subtitle),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(detail),
-        )
-}
-
 fn persisted_terminal_payload(ctx: &PanelBuildContext<'_>) -> (Option<String>, Option<TabColor>) {
     match parse_terminal_panel_payload(ctx.info()) {
         Some(payload) => (Some(payload.title), payload.tab_color),
@@ -677,8 +583,8 @@ pub fn register_workspace_panels(cx: &mut App) {
     register_panel(cx, PANEL_QUICK_BAR, |_ctx, window, cx| {
         panel_handle(cx.new(|cx| SnippetsPanel::new(window, cx)))
     });
-    register_panel(cx, PANEL_SENDER, |_ctx, _window, cx| {
-        panel_handle(cx.new(SenderPanel::new))
+    register_panel(cx, PANEL_SENDER, |_ctx, window, cx| {
+        panel_handle(cx.new(|cx| SenderPanel::new(window, cx)))
     });
     register_panel(cx, PANEL_TRANSFERS, |_ctx, _window, cx| {
         panel_handle(cx.new(TransferQueuePanel::new))

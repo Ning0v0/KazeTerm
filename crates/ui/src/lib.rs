@@ -24,7 +24,10 @@ pub use prompt_tracker::{
     AcceptDelta, AutocompletePopupState, PromptInputTracker, PromptTrackerOutcome,
     compute_accept_delta, is_sensitive_prompt_line,
 };
-pub use terminal_palette::{BackgroundRun, TerminalPalette, coalesce_row_backgrounds};
+pub use terminal_palette::{
+    BackgroundRun, TerminalPalette, coalesce_row_backgrounds, coalesce_row_backgrounds_for_line,
+    coalesce_row_backgrounds_with_highlights, rgba_bytes,
+};
 pub use terminal_view::{
     TerminalFontConfig, TerminalView, encode_injected_command, spawn_session_pump,
 };
@@ -46,6 +49,10 @@ pub use workspace::{
         DEFAULT_DEBOUNCE, LocalFileOpener, RemoteEditManager, RemoteEditSnapshot, RemoteEditStatus,
         SystemFileOpener, default_remote_edit_root, remote_path_short_hash,
         sanitize_remote_filename, staging_path_for,
+    },
+    sender_panel::{
+        BroadcastTargetInfo, SendTarget, SenderPanel, broadcast_bytes_to_transports,
+        format_sender_payload, resolve_broadcast_targets,
     },
     session_launcher::{LaunchError, SshLaunchPlan, default_vault_path, resolve_ssh_launch_plan},
     session_manager::{SessionManagerPanel, SessionTreeRow},

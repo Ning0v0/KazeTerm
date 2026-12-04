@@ -1,7 +1,9 @@
 //! Terminal color palette resolution and row background quad coalescing.
 
 use gpui_kit::{Hsla, Rgba, rgb};
-use term_engine::{SelectionBounds, SnapshotCell, TerminalColor, TerminalNamedColor};
+use term_engine::{
+    HighlightStyle, SelectionBounds, SnapshotCell, TerminalColor, TerminalNamedColor,
+};
 
 /// Terminal color theme used to resolve ANSI, 256-color, and TrueColor attributes.
 #[derive(Debug, Clone, PartialEq)]
@@ -228,6 +230,16 @@ pub(crate) fn rgb_bytes(r: u8, g: u8, b: u8) -> Hsla {
     })
 }
 
+/// Convert 8-bit RGBA components into a GPUI [`Hsla`] color.
+pub fn rgba_bytes(r: u8, g: u8, b: u8, a: u8) -> Hsla {
+    Hsla::from(Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: f32::from(a) / 255.0,
+    })
+}
+
 /// Coalesced horizontal background run for a single row (`start_col..end_col`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackgroundRun {
@@ -259,6 +271,19 @@ pub fn coalesce_row_backgrounds_for_line(
     selection: Option<SelectionBounds>,
     palette: &TerminalPalette,
 ) -> Vec<BackgroundRun> {
+    coalesce_row_backgrounds_with_highlights(cells, grid_line, selection, &[], palette)
+}
+
+/// Merge horizontally adjacent background quads including optional keyword highlight tints.
+///
+/// Explicit text selection always takes visual precedence over keyword highlight backgrounds.
+pub fn coalesce_row_backgrounds_with_highlights(
+    cells: &[SnapshotCell],
+    grid_line: Option<i32>,
+    selection: Option<SelectionBounds>,
+    row_highlights: &[Option<HighlightStyle>],
+    palette: &TerminalPalette,
+) -> Vec<BackgroundRun> {
     let mut runs: Vec<BackgroundRun> = Vec::new();
     let mut active: Option<BackgroundRun> = None;
 
@@ -267,7 +292,16 @@ pub fn coalesce_row_backgrounds_for_line(
             (Some(line), Some(sel)) => sel.contains_grid_cell(line, col),
             _ => false,
         };
-        let (_, bg) = palette.effective_colors(cell, selected);
+        let (_, mut bg) = palette.effective_colors(cell, selected);
+        if !selected
+            && bg == palette.background
+            && let Some(rgba) = row_highlights
+                .get(col)
+                .and_then(|entry| entry.as_ref())
+                .and_then(|style| style.bg)
+        {
+            bg = rgba_bytes(rgba.r, rgba.g, rgba.b, rgba.a);
+        }
 
         if bg == palette.background {
             if let Some(run) = active.take() {
@@ -406,6 +440,28 @@ mod tests {
                     color: palette.selection_bg,
                 },
             ]
+        );
+
+        let hl_style = Some(HighlightStyle {
+            fg: Some(term_engine::HighlightRgb::new(248, 81, 73)),
+            bg: Some(term_engine::HighlightRgba::new(248, 81, 73, 42)),
+            bold: true,
+        });
+        let hl_row = vec![hl_style, None, None, None, hl_style, None];
+        let hl_runs = coalesce_row_backgrounds_with_highlights(
+            &row_cells,
+            Some(0),
+            selection,
+            &hl_row,
+            &palette,
+        );
+        // Col 0 gets keyword highlight tint; col 4 stays selection_bg (selection takes precedence).
+        assert_eq!(hl_runs[0].start_col, 0);
+        assert_eq!(hl_runs[0].end_col, 1);
+        assert_eq!(hl_runs[0].color, rgba_bytes(248, 81, 73, 42));
+        assert_eq!(
+            hl_runs.last().expect("selection run").color,
+            palette.selection_bg
         );
     }
 }

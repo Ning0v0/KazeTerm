@@ -37,6 +37,7 @@ notify = "9.0"
 parking_lot = "0.12.5"
 portable-pty = "0.9.0"
 redb = "5.0.1"
+regex = "1.13.2"
 russh = { version = "0.65.4", default-features = false, features = ["flate2", "ring", "rsa"] }
 russh-sftp = "4.0.0"
 serde = { version = "1.0.228", features = ["derive"] }

@@ -203,6 +203,7 @@ fn m5_dod_autocomplete_ranking_latency_and_accept_delta_pipeline() {
             theme: ThemeId::OneDark,
             sftp_follow_cwd: true,
             autocomplete_enabled: true,
+            ..AppSettings::default()
         })
         .expect("save initial settings");
 

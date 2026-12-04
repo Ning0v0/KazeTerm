@@ -279,6 +279,8 @@ pub struct AppSettings {
     pub sftp_follow_cwd: bool,
     #[serde(default = "default_true")]
     pub autocomplete_enabled: bool,
+    #[serde(default = "default_true")]
+    pub keyword_highlighting_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -287,6 +289,7 @@ impl Default for AppSettings {
             theme: ThemeId::default(),
             sftp_follow_cwd: true,
             autocomplete_enabled: true,
+            keyword_highlighting_enabled: true,
         }
     }
 }
@@ -414,6 +417,7 @@ mod tests {
                 theme,
                 sftp_follow_cwd: theme != ThemeId::Dark,
                 autocomplete_enabled: theme != ThemeId::Light,
+                keyword_highlighting_enabled: theme != ThemeId::Dracula,
             };
             store.save(&settings).expect("save settings");
             assert_eq!(store.load(), Some(settings));
@@ -427,6 +431,7 @@ mod tests {
                 theme: ThemeId::Dracula,
                 sftp_follow_cwd: true,
                 autocomplete_enabled: true,
+                keyword_highlighting_enabled: true,
             })
         );
 

@@ -282,6 +282,7 @@ mod tests {
                 theme: ThemeId::OneDark,
                 sftp_follow_cwd: false,
                 autocomplete_enabled: true,
+                ..AppSettings::default()
             })
             .expect("seed settings");
 

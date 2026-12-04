@@ -151,6 +151,7 @@ pub struct StatusBarSnapshot {
     pub right_open: bool,
     pub bottom_open: bool,
     pub autocomplete_enabled: bool,
+    pub keyword_highlighting_enabled: bool,
     pub remote_metrics: Option<RemoteMetricsSummary>,
 }
 
@@ -290,6 +291,11 @@ pub fn render_status_bar(
     } else {
         "AC: OFF"
     };
+    let hl_label = if snapshot.keyword_highlighting_enabled {
+        "HL: ON"
+    } else {
+        "HL: OFF"
+    };
 
     let mut left_section = div()
         .flex()
@@ -339,6 +345,22 @@ pub fn render_status_bar(
             .cursor_pointer()
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 this.toggle_autocomplete(cx);
+            })),
+        )
+        .child(
+            status_chip(
+                hl_label,
+                snapshot.keyword_highlighting_enabled,
+                border,
+                accent,
+                accent_fg,
+                muted_fg,
+                transparent,
+            )
+            .id("statusbar-highlight-toggle")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.toggle_keyword_highlighting(cx);
             })),
         );
 

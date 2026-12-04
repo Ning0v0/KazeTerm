@@ -21,7 +21,8 @@ use gpui_kit::{
 use intelligence::CompletionKind;
 use protocol::SessionEventReceiver;
 use term_engine::{
-    CellFlags, CellSide, CursorShape, ScrollDelta, SelectionKind, TerminalEngine, TerminalSnapshot,
+    CellFlags, CellSide, CursorShape, HighlightEngine, HighlightStyle, ScrollDelta, SelectionKind,
+    TerminalColor, TerminalEngine, TerminalNamedColor, TerminalSnapshot,
 };
 
 use crate::{
@@ -29,7 +30,8 @@ use crate::{
         AutocompletePopupState, PromptInputTracker, PromptTrackerOutcome, compute_accept_delta,
     },
     terminal_input::{encode_keystroke, encode_paste, is_copy_shortcut, is_paste_shortcut},
-    terminal_palette::{TerminalPalette, coalesce_row_backgrounds_for_line},
+    terminal_palette::{TerminalPalette, coalesce_row_backgrounds_with_highlights, rgb_bytes},
+    workspace::WorkspaceHighlightHandle,
     workspace::intelligence_state::WorkspaceIntelligenceHandle,
 };
 
@@ -254,6 +256,7 @@ pub struct TerminalView {
     last_size: Rc<Cell<TerminalSize>>,
     prompt_tracker: PromptInputTracker,
     autocomplete: AutocompletePopupState,
+    highlight_enabled: bool,
     is_selecting: bool,
     scroll_pixel_remainder: f32,
     pump_task: tokio::task::JoinHandle<()>,
@@ -311,6 +314,7 @@ impl TerminalView {
             last_size: Rc::new(Cell::new(initial_size)),
             prompt_tracker: PromptInputTracker::new(),
             autocomplete: AutocompletePopupState::new(),
+            highlight_enabled: true,
             is_selecting: false,
             scroll_pixel_remainder: 0.0,
             pump_task,
@@ -346,6 +350,22 @@ impl TerminalView {
     /// Return the latest `OSC 7` working directory decoded for this terminal, if any.
     pub fn working_dir(&self) -> Option<String> {
         self.engine.working_dir()
+    }
+
+    /// Toggle viewport Regex keyword highlighting and return the new enabled state.
+    pub fn toggle_keyword_highlighting(&mut self, cx: &mut Context<Self>) -> bool {
+        let next = if let Some(handle) = cx.try_global::<WorkspaceHighlightHandle>() {
+            handle
+                .engine
+                .write()
+                .expect("highlight write lock")
+                .toggle_enabled()
+        } else {
+            self.highlight_enabled = !self.highlight_enabled;
+            self.highlight_enabled
+        };
+        cx.notify();
+        next
     }
 
     /// Update the fallback terminal palette and schedule a repaint.
@@ -706,6 +726,10 @@ impl Render for TerminalView {
             .try_global::<crate::theme::ActiveAppTheme>()
             .map(|active| active.palette.clone())
             .unwrap_or_else(|| self.palette.clone());
+        let highlight_engine = cx
+            .try_global::<WorkspaceHighlightHandle>()
+            .map(|h| Arc::clone(&h.engine));
+        let local_highlight_enabled = self.highlight_enabled;
         let prepaint_palette = palette.clone();
         let font_size_px = self.font_config.size_px;
         let line_height_ratio = self.font_config.line_height_ratio;
@@ -960,13 +984,28 @@ impl Render for TerminalView {
                         let ch = f32::from(cell_height);
                         let font_size = px(font_size_px);
 
+                        let hl_guard = if !snapshot.is_alt_screen() && local_highlight_enabled {
+                            highlight_engine.as_ref().and_then(|e| e.read().ok())
+                        } else {
+                            None
+                        };
+                        let hl_engine: Option<&HighlightEngine> =
+                            hl_guard.as_deref().filter(|engine| engine.is_enabled());
+
                         for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
                             let row_y = bounds.origin.y + px((row_idx as f32) * ch);
+                            let grid_line = snapshot.row_grid_line(row_idx);
+                            let row_highlights: Vec<Option<HighlightStyle>> =
+                                match (grid_line, hl_engine) {
+                                    (Some(_), Some(hl)) => hl.resolve_row_styles(row_cells),
+                                    _ => Vec::new(),
+                                };
 
-                            for run in coalesce_row_backgrounds_for_line(
+                            for run in coalesce_row_backgrounds_with_highlights(
                                 row_cells,
-                                snapshot.row_grid_line(row_idx),
+                                grid_line,
                                 snapshot.selection,
+                                &row_highlights,
                                 &palette,
                             ) {
                                 let x = bounds.origin.x + px((run.start_col as f32) * cw);
@@ -992,10 +1031,28 @@ impl Render for TerminalView {
                                 }
 
                                 let selected = snapshot.is_cell_selected(row_idx, col_idx);
-                                let (fg, _) = palette.effective_colors(cell, selected);
+                                let (mut fg, _) = palette.effective_colors(cell, selected);
+                                let mut cell_flags = cell.flags;
+
+                                if !selected
+                                    && !cell.flags.is_inverse()
+                                    && cell.fg
+                                        == TerminalColor::Named(TerminalNamedColor::Foreground)
+                                    && let Some(Some(hl)) = row_highlights.get(col_idx)
+                                {
+                                    if let Some(rgb) = hl.fg {
+                                        fg = rgb_bytes(rgb.r, rgb.g, rgb.b);
+                                        if cell.flags.is_dim() {
+                                            fg.a *= 0.65;
+                                        }
+                                    }
+                                    if hl.bold {
+                                        cell_flags = cell_flags.with_bold();
+                                    }
+                                }
 
                                 let shaped = cache.get_or_shape(
-                                    cell.c, cell.flags, fg, font_size, &base_font, window,
+                                    cell.c, cell_flags, fg, font_size, &base_font, window,
                                 );
                                 let cell_x = bounds.origin.x + px((col_idx as f32) * cw);
                                 let align_width = if cell.flags.is_wide() {
