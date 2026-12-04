@@ -266,11 +266,26 @@ pub fn active_theme_id(cx: &App) -> ThemeId {
         .unwrap_or_default()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent user preferences stored in `settings.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub theme: ThemeId,
+    #[serde(default = "default_true")]
+    pub sftp_follow_cwd: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeId::default(),
+            sftp_follow_cwd: true,
+        }
+    }
 }
 
 /// Cross-platform atomic store for `settings.json`.
@@ -392,10 +407,23 @@ mod tests {
         assert_eq!(store.load_or_default(), AppSettings::default());
 
         for theme in ThemeId::ALL {
-            let settings = AppSettings { theme };
+            let settings = AppSettings {
+                theme,
+                sftp_follow_cwd: theme != ThemeId::Dark,
+            };
             store.save(&settings).expect("save settings");
             assert_eq!(store.load(), Some(settings));
         }
+
+        // Existing settings.json without `sftp_follow_cwd` must deserialize with default `true`.
+        std::fs::write(&path, br#"{"theme":"dracula"}"#).expect("write legacy settings");
+        assert_eq!(
+            store.load(),
+            Some(AppSettings {
+                theme: ThemeId::Dracula,
+                sftp_follow_cwd: true,
+            })
+        );
 
         std::fs::write(&path, b"{ invalid json").expect("corrupt settings");
         assert!(store.load().is_none());

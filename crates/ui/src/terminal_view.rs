@@ -305,6 +305,11 @@ impl TerminalView {
         Arc::clone(&self.transport)
     }
 
+    /// Return the latest `OSC 7` working directory decoded for this terminal, if any.
+    pub fn working_dir(&self) -> Option<String> {
+        self.engine.working_dir()
+    }
+
     /// Update the fallback terminal palette and schedule a repaint.
     pub fn set_palette(&mut self, palette: TerminalPalette, cx: &mut Context<Self>) {
         self.palette = palette;

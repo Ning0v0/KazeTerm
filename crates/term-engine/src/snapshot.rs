@@ -362,6 +362,7 @@ pub struct TerminalSnapshot {
     pub bracketed_paste: bool,
     pub app_cursor_mode: bool,
     pub generation: u64,
+    pub working_dir: Option<String>,
     /// Viewport rows (`lines.len() == rows`), each with `cols` cells.
     pub lines: Vec<Vec<SnapshotCell>>,
 }

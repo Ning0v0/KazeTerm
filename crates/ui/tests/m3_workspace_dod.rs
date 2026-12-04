@@ -93,6 +93,7 @@ fn m3_full_workspace_restart_persistence_round_trip() {
     settings_store
         .save(&AppSettings {
             theme: ThemeId::Dracula,
+            ..AppSettings::default()
         })
         .expect("save settings");
 

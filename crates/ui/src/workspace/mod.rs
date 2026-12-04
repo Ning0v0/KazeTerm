@@ -105,6 +105,7 @@ impl WorkspaceView {
             .map(Arc::new)
             .map_err(|err| format!("Failed to open session vault: {err}"));
         let sftp_ctx = ActiveSftpContext::new();
+        sftp_ctx.configure_settings(settings.sftp_follow_cwd, settings_store.clone());
         let transfer_manager = TransferManager::with_default_runtime();
         let remote_edit_manager = RemoteEditManager::with_default_runtime();
         let workspace_weak = cx.entity().downgrade();
@@ -415,7 +416,10 @@ impl WorkspaceView {
     pub fn set_theme(&mut self, theme_id: ThemeId, cx: &mut Context<Self>) {
         self.active_theme = theme_id;
         apply_theme(theme_id, cx);
-        let _ = self.settings_store.save(&AppSettings { theme: theme_id });
+        let _ = self.settings_store.save(&AppSettings {
+            theme: theme_id,
+            sftp_follow_cwd: self.sftp_ctx.follow_cwd(),
+        });
         cx.notify();
     }
 
@@ -497,6 +501,9 @@ impl WorkspaceView {
             return;
         };
         let p = panel.read(cx);
+        if let Some(engine) = p.engine(cx) {
+            self.sftp_ctx.set_session_engine(p.session_id(), engine);
+        }
         if let Some(transport) = p.transport(cx) {
             self.sftp_ctx
                 .set_active_session(p.session_id(), p.title_text().to_string(), transport);
@@ -741,11 +748,12 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let terminals = self.center_terminals(cx);
-        let active_grid = terminals
+        let active_terminal = terminals
             .iter()
             .find(|panel| panel.read(cx).is_active())
-            .or_else(|| terminals.first())
-            .and_then(|panel| panel.read(cx).grid_size(cx));
+            .or_else(|| terminals.first());
+        let active_grid = active_terminal.and_then(|panel| panel.read(cx).grid_size(cx));
+        let active_cwd = active_terminal.and_then(|panel| panel.read(cx).working_dir(cx));
 
         let active_tab_color = self.active_tab_color(cx);
         let area = self.dock_area.read(cx);
@@ -765,6 +773,7 @@ impl Render for WorkspaceView {
             os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
             scale_factor: window.scale_factor(),
             active_grid,
+            active_cwd,
             terminal_count: terminals.len(),
             active_transfers: self.transfer_manager.active_count(),
             left_open,

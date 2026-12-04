@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +21,10 @@ use gpui_kit::{
     },
     div, px,
 };
+use term_engine::TerminalEngine;
 
 use crate::terminal_view::tokio_handle;
+use crate::theme::AppSettingsStore;
 use crate::workspace::layout::PANEL_SFTP;
 use crate::workspace::remote_edit::{
     RemoteEditManager, RemoteEditSnapshot, RemoteEditStatus, WorkspaceRemoteEditHandle,
@@ -164,6 +166,48 @@ struct ActiveSftpInner {
     active_session: Option<(SessionId, String)>,
     connecting_sessions: HashMap<SessionId, String>,
     cache: HashMap<SessionId, CachedSftpState>,
+    engines: HashMap<SessionId, Arc<TerminalEngine>>,
+}
+
+/// Deduplicating tracker governing when terminal `OSC 7` changes trigger automatic SFTP navigation.
+#[derive(Debug, Default)]
+pub struct CwdFollowTracker {
+    last_seen_cwd: HashMap<SessionId, String>,
+}
+
+impl CwdFollowTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluate whether an observed terminal working directory should trigger auto-navigation.
+    ///
+    /// When `follow_enabled` is `false`, returns `None` without advancing `last_seen_cwd` so
+    /// re-enabling Follow immediately synchronizes to the latest terminal directory.
+    pub fn evaluate(
+        &mut self,
+        session_id: SessionId,
+        observed_cwd: &str,
+        follow_enabled: bool,
+    ) -> Option<String> {
+        if !follow_enabled {
+            return None;
+        }
+        let norm = normalize_remote_path(observed_cwd);
+        if norm.is_empty() || norm == "." {
+            return None;
+        }
+        if self.last_seen_cwd.get(&session_id).map(String::as_str) == Some(norm.as_str()) {
+            return None;
+        }
+        self.last_seen_cwd.insert(session_id, norm.clone());
+        Some(norm)
+    }
+
+    /// Drop tracked CWD state for `session_id` (on tab close or Follow re-enable).
+    pub fn remove_session(&mut self, session_id: SessionId) {
+        self.last_seen_cwd.remove(&session_id);
+    }
 }
 
 /// Snapshot representing what the active terminal tab supports over SFTP.
@@ -196,6 +240,8 @@ pub enum ActiveSftpSnapshot {
 pub struct ActiveSftpContext {
     inner: Mutex<ActiveSftpInner>,
     generation: AtomicU64,
+    follow_cwd: AtomicBool,
+    settings_store: Mutex<Option<AppSettingsStore>>,
 }
 
 /// GPUI Global hosting [`ActiveSftpContext`] across `WorkspaceView`, `TerminalPanel`, and `SftpExplorerPanel`.
@@ -212,9 +258,63 @@ impl ActiveSftpContext {
                 active_session: None,
                 connecting_sessions: HashMap::new(),
                 cache: HashMap::new(),
+                engines: HashMap::new(),
             }),
             generation: AtomicU64::new(0),
+            follow_cwd: AtomicBool::new(true),
+            settings_store: Mutex::new(None),
         })
+    }
+
+    /// Configure initial `sftp_follow_cwd` preference and backing [`AppSettingsStore`].
+    pub fn configure_settings(&self, follow_cwd: bool, store: AppSettingsStore) {
+        self.follow_cwd.store(follow_cwd, Ordering::Release);
+        *self.settings_store.lock().expect("sftp settings lock") = Some(store);
+        self.bump_generation();
+    }
+
+    /// Return whether SFTP Explorer auto-follows terminal `OSC 7` working-directory changes.
+    pub fn follow_cwd(&self) -> bool {
+        self.follow_cwd.load(Ordering::Acquire)
+    }
+
+    /// Update the persisted `sftp_follow_cwd` toggle and notify observers.
+    pub fn set_follow_cwd(&self, enabled: bool) {
+        self.follow_cwd.store(enabled, Ordering::Release);
+        if let Some(store) = self
+            .settings_store
+            .lock()
+            .expect("sftp settings lock")
+            .clone()
+        {
+            let mut settings = store.load_or_default();
+            settings.sftp_follow_cwd = enabled;
+            let _ = store.save(&settings);
+        }
+        self.bump_generation();
+    }
+
+    /// Associate a session's [`TerminalEngine`] so Explorer polls can observe `OSC 7` updates.
+    pub fn set_session_engine(&self, session_id: SessionId, engine: Arc<TerminalEngine>) {
+        self.inner
+            .lock()
+            .expect("active sftp lock")
+            .engines
+            .insert(session_id, engine);
+        self.bump_generation();
+    }
+
+    /// Read `(session_id, working_dir, cwd_generation)` for the active session, if available.
+    pub fn active_working_dir(&self) -> Option<(SessionId, String, u64)> {
+        let (session_id, engine) = {
+            let guard = self.inner.lock().expect("active sftp lock");
+            let (session_id, _) = guard.active_session.as_ref()?;
+            let engine = guard.engines.get(session_id)?;
+            (*session_id, Arc::clone(engine))
+        };
+        let cwd_gen = engine.cwd_generation();
+        let cwd = engine.working_dir()?;
+        Some((session_id, cwd, cwd_gen))
     }
 
     pub fn generation(&self) -> u64 {
@@ -280,6 +380,7 @@ impl ActiveSftpContext {
             let mut guard = self.inner.lock().expect("active sftp lock");
             guard.cache.remove(&session_id);
             guard.connecting_sessions.remove(&session_id);
+            guard.engines.remove(&session_id);
             if guard
                 .active_session
                 .as_ref()
@@ -388,6 +489,8 @@ pub struct SftpExplorerPanel {
     path_input: Entity<InputState>,
     entries: Vec<SftpEntry>,
     active_edits: Vec<RemoteEditSnapshot>,
+    cwd_tracker: CwdFollowTracker,
+    last_seen_cwd_gen: Option<(SessionId, u64)>,
     selected_path: Option<String>,
     loading: bool,
     notice: Option<(NoticeKind, String)>,
@@ -429,6 +532,7 @@ impl SftpExplorerPanel {
                     };
                     panel.update(cx, |panel, cx| {
                         panel.sync_active_context(Some(window), cx);
+                        panel.sync_cwd_follow(cx);
                         panel.sync_remote_edits(cx);
                     });
                     true
@@ -453,6 +557,8 @@ impl SftpExplorerPanel {
             path_input,
             entries: Vec::new(),
             active_edits: Vec::new(),
+            cwd_tracker: CwdFollowTracker::new(),
+            last_seen_cwd_gen: None,
             selected_path: None,
             loading: false,
             notice: None,
@@ -462,6 +568,7 @@ impl SftpExplorerPanel {
             _poll_task: poll_task,
         };
         panel.sync_active_context(Some(window), cx);
+        panel.sync_cwd_follow(cx);
         panel.sync_remote_edits(cx);
         panel
     }
@@ -482,6 +589,7 @@ impl SftpExplorerPanel {
             } => {
                 if self.loaded_session != Some(session_id) {
                     self.loaded_session = Some(session_id);
+                    self.last_seen_cwd_gen = None;
                     self.selected_path = None;
                     self.drawer = None;
                     self.notice = None;
@@ -507,13 +615,67 @@ impl SftpExplorerPanel {
             | ActiveSftpSnapshot::LocalShell { .. }
             | ActiveSftpSnapshot::OpeningSftp { .. }
             | ActiveSftpSnapshot::Error { .. } => {
-                self.loaded_session = None;
+                if let Some(prev) = self.loaded_session.take() {
+                    self.cwd_tracker.remove_session(prev);
+                }
+                self.last_seen_cwd_gen = None;
                 self.entries.clear();
                 self.active_edits.clear();
                 self.selected_path = None;
                 self.drawer = None;
                 self.loading = false;
             }
+        }
+        cx.notify();
+    }
+
+    fn sync_cwd_follow(&mut self, cx: &mut Context<Self>) {
+        let Some(ctx) = &self.sftp_ctx else {
+            return;
+        };
+        if !ctx.follow_cwd() {
+            return;
+        }
+        let Some((session_id, client)) = self.active_ready_client() else {
+            return;
+        };
+        if self.loaded_session != Some(session_id) {
+            return;
+        }
+        let Some((cwd_sid, cwd, cwd_gen)) = ctx.active_working_dir() else {
+            return;
+        };
+        if cwd_sid != session_id || self.last_seen_cwd_gen == Some((cwd_sid, cwd_gen)) {
+            return;
+        }
+        self.last_seen_cwd_gen = Some((cwd_sid, cwd_gen));
+
+        let Some(target) = self.cwd_tracker.evaluate(session_id, &cwd, true) else {
+            return;
+        };
+        if normalize_remote_path(&self.current_path) == target {
+            return;
+        }
+        self.fetch_directory_target(session_id, client, Some(target), false, true, cx);
+    }
+
+    fn toggle_follow_cwd(&mut self, cx: &mut Context<Self>) {
+        let Some(ctx) = self.sftp_ctx.as_ref().cloned() else {
+            return;
+        };
+        let next = !ctx.follow_cwd();
+        ctx.set_follow_cwd(next);
+        if next {
+            if let Some(sid) = self.loaded_session {
+                self.cwd_tracker.remove_session(sid);
+            }
+            self.last_seen_cwd_gen = None;
+            self.sync_cwd_follow(cx);
+        } else {
+            self.notice = Some((
+                NoticeKind::Info,
+                "Auto-follow CWD disabled (manual SFTP browsing).".to_owned(),
+            ));
         }
         cx.notify();
     }
@@ -588,11 +750,10 @@ impl SftpExplorerPanel {
         let Some((session_id, client)) = self.active_ready_client() else {
             return;
         };
-        self.current_path = path.clone();
-        self.session_paths.insert(session_id, path);
         self.selected_path = None;
         self.drawer = None;
-        self.fetch_directory(session_id, client, resolve_home, cx);
+        let explicit = if resolve_home { None } else { Some(path) };
+        self.fetch_directory_target(session_id, client, explicit, resolve_home, false, cx);
     }
 
     fn fetch_directory(
@@ -602,15 +763,29 @@ impl SftpExplorerPanel {
         resolve_home: bool,
         cx: &mut Context<Self>,
     ) {
+        self.fetch_directory_target(session_id, client, None, resolve_home, false, cx);
+    }
+
+    fn fetch_directory_target(
+        &mut self,
+        session_id: SessionId,
+        client: Arc<dyn SftpClient>,
+        explicit_target: Option<String>,
+        resolve_home: bool,
+        is_auto_follow: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.request_seq = self.request_seq.wrapping_add(1);
         let seq = self.request_seq;
         let requested_path = if resolve_home {
             ".".to_owned()
         } else {
-            self.current_path.clone()
+            explicit_target.unwrap_or_else(|| self.current_path.clone())
         };
         self.loading = true;
-        self.notice = None;
+        if !is_auto_follow {
+            self.notice = None;
+        }
         cx.notify();
 
         let join_handle = tokio_handle().spawn(async move {
@@ -622,8 +797,10 @@ impl SftpExplorerPanel {
             } else {
                 requested_path
             };
-            let list = client.list_dir(&effective_path).await?;
-            Ok::<_, core_types::TransportError>((effective_path, list))
+            match client.list_dir(&effective_path).await {
+                Ok(list) => Ok((effective_path, list)),
+                Err(err) => Err((effective_path, err)),
+            }
         });
 
         cx.spawn(async move |this, cx| {
@@ -638,10 +815,18 @@ impl SftpExplorerPanel {
                         panel.current_path = resolved_path.clone();
                         panel.session_paths.insert(session_id, resolved_path);
                         panel.entries = entries;
+                        panel.selected_path = None;
                         panel.notice = None;
                     }
-                    Ok(Err(err)) => {
-                        panel.notice = Some((NoticeKind::Error, format!("SFTP error: {err}")));
+                    Ok(Err((attempted_path, err))) => {
+                        if is_auto_follow {
+                            panel.notice = Some((
+                                NoticeKind::Info,
+                                format!("Auto-follow skipped '{attempted_path}': {err}"),
+                            ));
+                        } else {
+                            panel.notice = Some((NoticeKind::Error, format!("SFTP error: {err}")));
+                        }
                     }
                     Err(join_err) => {
                         panel.notice =
@@ -1268,6 +1453,18 @@ impl Render for SftpExplorerPanel {
                 let has_selection = selected_entry.is_some();
                 let can_edit_selection =
                     selected_entry.is_some_and(|e| e.file_type != SftpFileType::Directory);
+                let follow_enabled = self.sftp_ctx.as_ref().is_none_or(|c| c.follow_cwd());
+                let follow_btn = {
+                    let btn = Button::new("sftp-nav-follow").xsmall();
+                    if follow_enabled {
+                        btn.secondary().label("Follow: ON")
+                    } else {
+                        btn.ghost().label("Follow: OFF")
+                    }
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.toggle_follow_cwd(cx);
+                    }))
+                };
                 let mut root = div()
                     .size_full()
                     .flex()
@@ -1326,7 +1523,8 @@ impl Render for SftpExplorerPanel {
                                             cx,
                                         );
                                     }))
-                            }),
+                            })
+                            .child(follow_btn),
                     )
                     .child(Input::new(&self.path_input).xsmall())
                     .child(
@@ -1667,5 +1865,56 @@ mod tests {
         let with_exec = toggle_permission_bit(base, 0o111);
         assert_eq!(with_exec.to_symbolic(), "rwxr-xr-x");
         assert_eq!(format_octal_mode(with_exec), "0755");
+    }
+
+    #[test]
+    fn cwd_follow_tracker_dedups_preserves_manual_nav_and_persists_toggle() {
+        let sid = uuid::Uuid::new_v4();
+        let mut tracker = CwdFollowTracker::new();
+
+        // Disabled follow never advances tracking so turning it ON syncs immediately.
+        assert_eq!(tracker.evaluate(sid, "/var/log", false), None);
+        assert_eq!(
+            tracker.evaluate(sid, "/var/log/", true),
+            Some("/var/log".to_owned())
+        );
+
+        // Repeated prompts at the same directory deduplicate cleanly (preserving manual SFTP nav).
+        assert_eq!(tracker.evaluate(sid, "/var/log", true), None);
+        assert_eq!(tracker.evaluate(sid, "/var//log/.", true), None);
+
+        // New OSC 7 directory resumes following.
+        assert_eq!(
+            tracker.evaluate(sid, "/etc/nginx", true),
+            Some("/etc/nginx".to_owned())
+        );
+        assert_eq!(tracker.evaluate(sid, "/etc/nginx", true), None);
+
+        // Removing session resets CWD history for that session ID.
+        tracker.remove_session(sid);
+        assert_eq!(
+            tracker.evaluate(sid, "/etc/nginx", true),
+            Some("/etc/nginx".to_owned())
+        );
+
+        // ActiveSftpContext persists `sftp_follow_cwd` into settings.json while keeping theme.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = AppSettingsStore::at_path(dir.path().join("settings.json"));
+        store
+            .save(&crate::theme::AppSettings {
+                theme: crate::theme::ThemeId::Dracula,
+                sftp_follow_cwd: true,
+            })
+            .expect("seed settings");
+
+        let ctx = ActiveSftpContext::new();
+        ctx.configure_settings(true, store.clone());
+        assert!(ctx.follow_cwd());
+
+        ctx.set_follow_cwd(false);
+        assert!(!ctx.follow_cwd());
+        let loaded = store.load().expect("reload settings");
+        assert_eq!(loaded.theme, crate::theme::ThemeId::Dracula);
+        assert!(!loaded.sftp_follow_cwd);
     }
 }

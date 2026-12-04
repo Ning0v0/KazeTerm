@@ -8212,6 +8212,7 @@ dependencies = [
  "notify",
  "protocol",
  "russh",
+ "russh-sftp",
  "serde",
  "serde_json",
  "tempfile",

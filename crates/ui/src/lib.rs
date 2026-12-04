@@ -41,9 +41,9 @@ pub use workspace::{
     session_launcher::{LaunchError, SshLaunchPlan, default_vault_path, resolve_ssh_launch_plan},
     session_manager::{SessionManagerPanel, SessionTreeRow},
     sftp_explorer::{
-        ActiveSftpContext, ActiveSftpSnapshot, SftpExplorerPanel, format_bytes, format_octal_mode,
-        format_speed, format_unix_timestamp, join_remote_path, normalize_remote_path,
-        parent_remote_path, toggle_permission_bit,
+        ActiveSftpContext, ActiveSftpSnapshot, CwdFollowTracker, SftpExplorerPanel, format_bytes,
+        format_octal_mode, format_speed, format_unix_timestamp, join_remote_path,
+        normalize_remote_path, parent_remote_path, toggle_permission_bit,
     },
     transfer_manager::{TransferJobSnapshot, TransferJobStatus, TransferManager},
     transfer_queue::TransferQueuePanel,

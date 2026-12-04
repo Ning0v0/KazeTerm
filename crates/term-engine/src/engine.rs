@@ -19,6 +19,7 @@ use parking_lot::{FairMutex, Mutex};
 use crate::{
     config::TerminalConfig,
     events::{EngineEventProxy, TerminalOutputEvent},
+    osc7::Osc7Tracker,
     snapshot::{
         CellFlags, CursorShape, CursorState, SelectionBounds, SnapshotCell, TerminalColor,
         TerminalSnapshot,
@@ -125,9 +126,11 @@ impl Dimensions for TermDimensions {
 pub struct TerminalEngine {
     term: FairMutex<Term<EngineEventProxy>>,
     parser: Mutex<Processor>,
+    osc7: Mutex<Osc7Tracker>,
     events: EngineEventProxy,
     dirty: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    cwd_generation: AtomicU64,
 }
 
 impl TerminalEngine {
@@ -142,9 +145,11 @@ impl TerminalEngine {
         Self {
             term: FairMutex::new(term),
             parser: Mutex::new(Processor::new()),
+            osc7: Mutex::new(Osc7Tracker::new()),
             events,
             dirty,
             generation,
+            cwd_generation: AtomicU64::new(0),
         }
     }
 
@@ -155,6 +160,14 @@ impl TerminalEngine {
     pub fn feed_bytes(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
+        }
+
+        // Track OSC 7 separately from `term` so `term` and `osc7` locks are never nested.
+        {
+            let mut osc7 = self.osc7.lock();
+            osc7.feed_bytes(bytes);
+            self.cwd_generation
+                .store(osc7.generation(), Ordering::Release);
         }
 
         // Lock ordering invariant: `parser` is ONLY ever acquired here, always before `term`.
@@ -268,6 +281,16 @@ impl TerminalEngine {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Return the latest `OSC 7` working directory decoded for this terminal, if any.
+    pub fn working_dir(&self) -> Option<String> {
+        self.osc7.lock().current_dir().map(str::to_owned)
+    }
+
+    /// Monotonically increasing generation counter bumped whenever `OSC 7` updates [`Self::working_dir`].
+    pub fn cwd_generation(&self) -> u64 {
+        self.cwd_generation.load(Ordering::Acquire)
+    }
+
     /// Drain pending terminal query replies (e.g., DSR `\x1b[row;colR`) to write back to the PTY.
     pub fn drain_pty_writes(&self) -> Vec<String> {
         self.events.drain_pty_writes()
@@ -280,56 +303,71 @@ impl TerminalEngine {
 
     /// Capture an immutable, UI-agnostic snapshot of the currently visible viewport.
     pub fn snapshot(&self) -> TerminalSnapshot {
-        let term = self.term.lock();
-        let cols = term.columns();
-        let rows = term.screen_lines();
-        let history_size = term.history_size();
-        let generation = self.generation.load(Ordering::Acquire);
+        let (cols, rows, display_offset, history_size, generation, lines, cursor, selection, mode) = {
+            let term = self.term.lock();
+            let cols = term.columns();
+            let rows = term.screen_lines();
+            let history_size = term.history_size();
+            let generation = self.generation.load(Ordering::Acquire);
 
-        let content = term.renderable_content();
-        let display_offset = content.display_offset;
-        let palette = content.colors;
-        let mode = content.mode;
+            let content = term.renderable_content();
+            let display_offset = content.display_offset;
+            let palette = content.colors;
+            let mode = content.mode;
 
-        let mut lines = vec![vec![SnapshotCell::default(); cols]; rows];
-        for indexed in content.display_iter {
-            let Some(vp) = point_to_viewport(display_offset, indexed.point) else {
-                continue;
-            };
-            let row = vp.line;
-            let col = vp.column.0;
-            if row >= rows || col >= cols {
-                continue;
+            let mut lines = vec![vec![SnapshotCell::default(); cols]; rows];
+            for indexed in content.display_iter {
+                let Some(vp) = point_to_viewport(display_offset, indexed.point) else {
+                    continue;
+                };
+                let row = vp.line;
+                let col = vp.column.0;
+                if row >= rows || col >= cols {
+                    continue;
+                }
+                let cell = indexed.cell;
+                lines[row][col] = SnapshotCell {
+                    c: cell.c,
+                    zerowidth: cell.zerowidth().map(<[char]>::to_vec),
+                    fg: TerminalColor::from_alacritty(cell.fg, palette),
+                    bg: TerminalColor::from_alacritty(cell.bg, palette),
+                    flags: CellFlags::from_alacritty(cell.flags),
+                };
             }
-            let cell = indexed.cell;
-            lines[row][col] = SnapshotCell {
-                c: cell.c,
-                zerowidth: cell.zerowidth().map(<[char]>::to_vec),
-                fg: TerminalColor::from_alacritty(cell.fg, palette),
-                bg: TerminalColor::from_alacritty(cell.bg, palette),
-                flags: CellFlags::from_alacritty(cell.flags),
-            };
-        }
 
-        let cursor_shape: CursorShape = content.cursor.shape.into();
-        let cursor_vp = point_to_viewport(display_offset, content.cursor.point);
-        let cursor = match cursor_vp {
-            Some(vp) if vp.line < rows && vp.column.0 < cols => CursorState {
-                col: vp.column.0,
-                row: vp.line,
-                shape: cursor_shape,
-                visible: mode.contains(TermMode::SHOW_CURSOR)
-                    && cursor_shape != CursorShape::Hidden,
-            },
-            _ => CursorState {
-                col: content.cursor.point.column.0.min(cols.saturating_sub(1)),
-                row: rows.saturating_sub(1),
-                shape: cursor_shape,
-                visible: false,
-            },
+            let cursor_shape: CursorShape = content.cursor.shape.into();
+            let cursor_vp = point_to_viewport(display_offset, content.cursor.point);
+            let cursor = match cursor_vp {
+                Some(vp) if vp.line < rows && vp.column.0 < cols => CursorState {
+                    col: vp.column.0,
+                    row: vp.line,
+                    shape: cursor_shape,
+                    visible: mode.contains(TermMode::SHOW_CURSOR)
+                        && cursor_shape != CursorShape::Hidden,
+                },
+                _ => CursorState {
+                    col: content.cursor.point.column.0.min(cols.saturating_sub(1)),
+                    row: rows.saturating_sub(1),
+                    shape: cursor_shape,
+                    visible: false,
+                },
+            };
+
+            let selection = content.selection.map(SelectionBounds::from);
+            (
+                cols,
+                rows,
+                display_offset,
+                history_size,
+                generation,
+                lines,
+                cursor,
+                selection,
+                mode,
+            )
         };
 
-        let selection = content.selection.map(SelectionBounds::from);
+        let working_dir = self.working_dir();
 
         TerminalSnapshot {
             cols,
@@ -342,6 +380,7 @@ impl TerminalEngine {
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             app_cursor_mode: mode.contains(TermMode::APP_CURSOR),
             generation,
+            working_dir,
             lines,
         }
     }
@@ -563,5 +602,21 @@ mod tests {
         assert_eq!(snap.cols, 100);
         assert_eq!(snap.rows, 30);
         assert_eq!(snap.line_text(0).as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn feed_bytes_updates_osc7_working_dir_and_snapshot_cleanly() {
+        let engine = make_engine(40, 6);
+        assert_eq!(engine.working_dir(), None);
+        assert_eq!(engine.cwd_generation(), 0);
+        assert_eq!(engine.snapshot().working_dir, None);
+
+        engine.feed_bytes(b"\x1b]7;file://prod-01/srv/app%20v2\x07ready$ ");
+        assert_eq!(engine.working_dir().as_deref(), Some("/srv/app v2"));
+        assert_eq!(engine.cwd_generation(), 1);
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.working_dir.as_deref(), Some("/srv/app v2"));
+        assert_eq!(snap.line_text(0).as_deref(), Some("ready$"));
     }
 }

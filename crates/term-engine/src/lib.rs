@@ -3,11 +3,13 @@
 pub mod config;
 pub mod engine;
 pub mod events;
+pub mod osc7;
 pub mod snapshot;
 
 pub use config::{DEFAULT_SCROLLBACK_LINES, TerminalConfig};
 pub use engine::{CellSide, ScrollDelta, SelectionKind, TerminalEngine};
 pub use events::{ClipboardTarget, TerminalOutputEvent};
+pub use osc7::{MAX_OSC7_PAYLOAD_BYTES, Osc7Tracker, parse_osc7_uri};
 pub use snapshot::{
     CellFlags, CursorShape, CursorState, GridPoint, SelectionBounds, SnapshotCell, TerminalColor,
     TerminalNamedColor, TerminalSnapshot,

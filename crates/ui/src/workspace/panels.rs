@@ -226,9 +226,13 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
-        let view = cx.new(|cx| TerminalView::new(engine, Arc::clone(&transport), events, cx));
+        let view =
+            cx.new(|cx| TerminalView::new(Arc::clone(&engine), Arc::clone(&transport), events, cx));
         let fh = view.read(cx).focus_handle().clone();
         self.content = TerminalPanelContent::Live(view);
+        if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+            handle.ctx.set_session_engine(self.session_id, engine);
+        }
         if self.is_active {
             window.focus(&fh, cx);
             if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
@@ -300,6 +304,22 @@ impl TerminalPanel {
             TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
         }
     }
+
+    /// Return the underlying [`TerminalEngine`] if this tab is live.
+    pub fn engine(&self, cx: &App) -> Option<Arc<TerminalEngine>> {
+        match &self.content {
+            TerminalPanelContent::Live(view) => Some(Arc::clone(view.read(cx).engine())),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
+    }
+
+    /// Return the latest decoded `OSC 7` working directory for this tab, if live and known.
+    pub fn working_dir(&self, cx: &App) -> Option<String> {
+        match &self.content {
+            TerminalPanelContent::Live(view) => view.read(cx).working_dir(),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
+    }
 }
 
 impl EventEmitter<PanelEvent> for TerminalPanel {}
@@ -335,8 +355,10 @@ impl BasePanel for TerminalPanel {
                 TerminalPanelContent::Live(view) => {
                     let fh = view.read(cx).focus_handle().clone();
                     let transport = view.read(cx).transport();
+                    let engine = Arc::clone(view.read(cx).engine());
                     window.focus(&fh, cx);
                     if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+                        handle.ctx.set_session_engine(self.session_id, engine);
                         handle.ctx.set_active_session(
                             self.session_id,
                             self.title.to_string(),

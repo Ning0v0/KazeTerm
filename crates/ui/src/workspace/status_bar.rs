@@ -10,11 +10,23 @@ pub struct StatusBarSnapshot {
     pub os_arch: String,
     pub scale_factor: f32,
     pub active_grid: Option<(usize, usize)>,
+    pub active_cwd: Option<String>,
     pub terminal_count: usize,
     pub active_transfers: usize,
     pub left_open: bool,
     pub right_open: bool,
     pub bottom_open: bool,
+}
+
+fn compact_cwd(cwd: &str, max_chars: usize) -> String {
+    let total = cwd.chars().count();
+    if total <= max_chars || max_chars <= 1 {
+        return cwd.to_owned();
+    }
+    let tail_chars = max_chars - 1;
+    let skip = total - tail_chars;
+    let tail: String = cwd.chars().skip(skip).collect();
+    format!("…{tail}")
 }
 
 fn dock_badge(label: &'static str, open: bool, cx: &App) -> gpui_kit::Div {
@@ -49,18 +61,23 @@ pub fn render_status_bar(snapshot: &StatusBarSnapshot, cx: &App) -> impl IntoEle
     } else {
         "tabs"
     };
+    let cwd_suffix = match &snapshot.active_cwd {
+        Some(cwd) if !cwd.is_empty() => format!("  •  {}", compact_cwd(cwd, 42)),
+        _ => String::new(),
+    };
     let xfer_suffix = if snapshot.active_transfers > 0 {
         format!("  •  {} xfer active", snapshot.active_transfers)
     } else {
         String::new()
     };
     let telemetry = format!(
-        "{}  •  {:.2}x HiDPI  •  {}  •  {} {}{}",
+        "{}  •  {:.2}x HiDPI  •  {}  •  {} {}{}{}",
         snapshot.os_arch,
         snapshot.scale_factor,
         grid_label,
         snapshot.terminal_count,
         tabs_word,
+        cwd_suffix,
         xfer_suffix
     );
 
