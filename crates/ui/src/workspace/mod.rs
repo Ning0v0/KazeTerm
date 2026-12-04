@@ -8,6 +8,7 @@ pub mod remote_edit;
 pub mod session_launcher;
 pub mod session_manager;
 pub mod sftp_explorer;
+pub mod snippets_panel;
 pub mod status_bar;
 pub mod titlebar;
 pub mod transfer_manager;
@@ -116,7 +117,7 @@ impl WorkspaceView {
         let workspace_weak = cx.entity().downgrade();
         cx.set_global(WorkspaceVaultHandle {
             store: vault.clone(),
-            workspace: workspace_weak,
+            workspace: workspace_weak.clone(),
         });
         cx.set_global(WorkspaceSftpHandle {
             ctx: Arc::clone(&sftp_ctx),
@@ -129,6 +130,7 @@ impl WorkspaceView {
         });
         cx.set_global(WorkspaceIntelligenceHandle {
             state: Arc::clone(&intelligence),
+            workspace: workspace_weak,
         });
 
         register_workspace_panels(cx);
@@ -496,6 +498,39 @@ impl WorkspaceView {
     fn active_tab_color(&self, cx: &App) -> Option<TabColor> {
         self.active_terminal_entity(cx)
             .and_then(|panel| panel.read(cx).tab_color())
+    }
+
+    /// Return `(title, osc7_working_dir)` for the active center terminal tab, if present.
+    pub fn active_terminal_context(&self, cx: &App) -> Option<(String, Option<String>)> {
+        let panel = self.active_terminal_entity(cx)?;
+        let p = panel.read(cx);
+        Some((p.title_text().to_string(), p.working_dir(cx)))
+    }
+
+    /// Dispatch `command` (optionally executing with `\r`) into the active center terminal tab.
+    pub fn dispatch_command_to_active_terminal(
+        &mut self,
+        command: &str,
+        execute: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, Option<String>), String> {
+        let Some(panel) = self.active_terminal_entity(cx) else {
+            return Err("No active terminal tab available.".to_owned());
+        };
+        let (title, cwd, fh) = {
+            let p = panel.read(cx);
+            (
+                p.title_text().to_string(),
+                p.working_dir(cx),
+                p.terminal_focus_handle(cx),
+            )
+        };
+        panel.update(cx, |p, cx| p.inject_command(command, execute, cx))?;
+        if let Some(fh) = fh {
+            window.focus(&fh, cx);
+        }
+        Ok((title, cwd))
     }
 
     fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {

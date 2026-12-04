@@ -29,6 +29,7 @@ use crate::workspace::layout::{
 use crate::workspace::remote_edit::WorkspaceRemoteEditHandle;
 use crate::workspace::session_manager::SessionManagerPanel;
 use crate::workspace::sftp_explorer::{SftpExplorerPanel, WorkspaceSftpHandle};
+use crate::workspace::snippets_panel::SnippetsPanel;
 use crate::workspace::transfer_queue::TransferQueuePanel;
 
 /// Blue tab accent complementing [`TabColor::PROD_RED`], [`TabColor::STAGING_YELLOW`],
@@ -327,6 +328,25 @@ impl TerminalPanel {
             TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
         }
     }
+
+    /// Inject a command string (with optional Enter `\r`) into this terminal tab's active view.
+    pub fn inject_command(
+        &mut self,
+        command: &str,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match &self.content {
+            TerminalPanelContent::Live(view) => {
+                view.update(cx, |tv, cx| tv.inject_command(command, execute, cx));
+                Ok(())
+            }
+            TerminalPanelContent::Connecting(_) => {
+                Err("Terminal session is still connecting.".to_owned())
+            }
+            TerminalPanelContent::Error(err) => Err(format!("Terminal unavailable: {err}")),
+        }
+    }
 }
 
 impl EventEmitter<PanelEvent> for TerminalPanel {}
@@ -571,14 +591,6 @@ define_placeholder_panel!(
 );
 
 define_placeholder_panel!(
-    QuickBarPanel,
-    PANEL_QUICK_BAR,
-    "Quick Bar",
-    "Parameterized Quick Commands (M5)",
-    "Reusable snippet buttons and one-click server telemetry macros."
-);
-
-define_placeholder_panel!(
     SenderPanel,
     PANEL_SENDER,
     "Sender",
@@ -636,8 +648,8 @@ pub fn register_workspace_panels(cx: &mut App) {
     register_panel(cx, PANEL_OUTLINE, |_ctx, _window, cx| {
         panel_handle(cx.new(OutlinePanel::new))
     });
-    register_panel(cx, PANEL_QUICK_BAR, |_ctx, _window, cx| {
-        panel_handle(cx.new(QuickBarPanel::new))
+    register_panel(cx, PANEL_QUICK_BAR, |_ctx, window, cx| {
+        panel_handle(cx.new(|cx| SnippetsPanel::new(window, cx)))
     });
     register_panel(cx, PANEL_SENDER, |_ctx, _window, cx| {
         panel_handle(cx.new(SenderPanel::new))

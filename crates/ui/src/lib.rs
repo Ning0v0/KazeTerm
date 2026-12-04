@@ -51,6 +51,7 @@ pub use workspace::{
         format_octal_mode, format_speed, format_unix_timestamp, join_remote_path,
         normalize_remote_path, parent_remote_path, toggle_permission_bit,
     },
+    snippets_panel::SnippetsPanel,
     transfer_manager::{TransferJobSnapshot, TransferJobStatus, TransferManager},
     transfer_queue::TransferQueuePanel,
 };

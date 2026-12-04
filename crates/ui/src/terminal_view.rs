@@ -339,6 +339,31 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Inject `command` directly into the PTY transport, optionally appending `\r` to execute it.
+    pub fn inject_command(&mut self, command: &str, execute: bool, cx: &mut Context<Self>) {
+        if command.is_empty() && !execute {
+            return;
+        }
+        let bytes = if execute {
+            let mut buf = Vec::with_capacity(command.len() + 1);
+            buf.extend_from_slice(command.as_bytes());
+            buf.push(b'\r');
+            buf
+        } else {
+            command.as_bytes().to_vec()
+        };
+
+        if execute {
+            self.prompt_tracker.reset();
+        } else {
+            self.prompt_tracker.insert_str(command);
+        }
+        self.autocomplete.clear();
+        self.engine.scroll_to_bottom();
+        self.send_bytes(bytes);
+        cx.notify();
+    }
+
     /// Abort the output pump and asynchronously close the underlying transport immediately.
     pub fn close_transport(&self) {
         self.pump_task.abort();

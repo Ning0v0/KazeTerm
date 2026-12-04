@@ -3,6 +3,7 @@
 pub mod autocomplete;
 pub mod dictionary;
 pub mod history;
+pub mod snippets;
 
 pub use autocomplete::{
     AutocompleteEngine, CompletionCandidate, CompletionContext, CompletionKind, CompletionPosition,
@@ -12,6 +13,11 @@ pub use dictionary::{BUILTIN_COMMANDS, CommandCategory, CommandDictionary, Comma
 pub use history::{
     DEFAULT_MAX_HISTORY_ENTRIES, HISTORY_EXPORT_VERSION, HistoryConfig, HistoryEntry, HistoryError,
     HistoryRecordRequest, HistoryResult, HistoryStore, default_history_path,
+};
+pub use snippets::{
+    SNIPPETS_EXPORT_VERSION, Snippet, SnippetDraft, SnippetError, SnippetResult, SnippetStore,
+    TemplateVar, build_context_values, default_snippets_path, extract_template_vars,
+    render_snippet_command,
 };
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).

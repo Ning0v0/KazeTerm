@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M5 in progress (Task 2 complete: live `TerminalView` floating autocomplete popup, inline ghost text, `WorkspaceIntelligenceHandle`, `PromptInputTracker` alt-screen/password guards & `history.redb` recording) -> Ready for M5 Task 3
+* **Current Stage**: M5 in progress (Task 3 complete: persistent `redb` `SnippetStore`, `{{var:default}}` template engine, `WorkspaceIntelligenceHandle` dispatch & Right-dock `SnippetsPanel`) -> Ready for M5 Task 4
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -400,4 +400,21 @@
   * Rendered a viewport-clamped cursor-anchored `.absolute()` autocomplete popup (`HIST`/`CMD`/`SUB`/`FLAG` badges, candidate text, description, click-to-accept, footer shortcut hint) and painted muted inline ghost text (`alpha = 0.42`) inside the GPUI canvas.
   * Added non-intrusive keyboard interception: `Tab` accepts selection when popup is visible (and forwards normal `\t` to PTY when closed), `Right` accepts EOL ghost text, `Down`/`Ctrl+N` and `Up`/`Ctrl+P` cycle selection only while open, and `Esc` dismisses the current popup without leaking `\x1b` to the shell. Records accepted/entered non-sensitive commands with session label (`with_session_label`) and active `OSC 7` `working_dir`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`119` non-ignored tests passing including `alt_screen_mode_transitions_on_decset_1049`, `intelligence_handle_completes_records_and_persists_toggle`, `prompt_tracker_handles_editing_aborts_submissions_and_security_guards`, and `accept_delta_ghost_text_cycling_and_dismiss_work_cleanly`; `1` explicit `#[ignore]` 100 MiB stress test), `bash scripts/ci/pure-rust-policy.sh` (`3078` target-crate entries), `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
-* Next task (**M5 Task 3**): Implement `OSC 133` command boundary tracking in `crates/term-engine`, Right-dock **History Outline** (`PANEL_OUTLINE`), and **Quick Bar** / parameterized Snippets & multi-line **Sender** (`PANEL_QUICK_BAR` / `PANEL_SENDER`) in `crates/ui`.
+### M5 Task 3 (2026-12-04): Persistent `SnippetStore`, Template Variable Substitution & Right-Dock `SnippetsPanel`
+* **`crates/intelligence/src/snippets.rs`** (`crates/intelligence/src/history.rs`, `crates/intelligence/src/lib.rs`):
+  * Extracted `default_config_dir()` in `history.rs` so `snippets.rs` shares the same XDG/macOS/Windows config root (`snippets.redb` alongside `history.redb`).
+  * Implemented `redb`-backed `SnippetStore` (`SNIPPETS_TABLE`, `SNIPPET_METADATA_TABLE`, `SNIPPETS_EXPORT_VERSION`) with `open`, `open_default`, `open_in_memory`, `len`, `is_empty`, `create`, `update`, `delete`, `get`, `list`, `folders`, `search`, `record_usage`, `export_json`, `import_json`, and idempotent `seed_defaults_if_empty()` (9 starter snippets across System, Docker, Kubernetes, Network, Git, Files).
+  * Implemented non-nested `{{var}}` / `{{var:default}}` template scanner (`extract_template_vars`, `render_snippet_command`, `build_context_values` populating `cwd` and `session` context defaults, preserving Go templates such as `{{.Names}}` and invalid/unclosed braces).
+  * Added unit tests `redb_snippet_crud_search_usage_seed_and_export_round_trip` and `template_variable_extraction_substitution_and_literal_edge_cases` (`10/10` `intelligence` tests passing).
+* **`crates/ui/src/workspace/intelligence_state.rs` & Terminal Dispatch (`terminal_view.rs`, `workspace/panels.rs`, `workspace/mod.rs`)**:
+  * Extended `WorkspaceIntelligence` / `WorkspaceIntelligenceHandle` with lazy `OnceLock<Arc<SnippetStore>>`, `generation: AtomicU64`, `with_stores`, `generation`, `snippet_store`, `delete_history`, `clear_history`, `create_snippet`, `update_snippet`, `delete_snippet`, `record_snippet_usage`, `render_snippet_for_context`, and `workspace: WeakEntity<WorkspaceView>`, plus unit test `workspace_intelligence_snippet_crud_generation_and_context_render`.
+  * Added `TerminalView::inject_command`, `TerminalPanel::inject_command`, `WorkspaceView::active_terminal_context`, and `WorkspaceView::dispatch_command_to_active_terminal`.
+* **`crates/ui/src/workspace/snippets_panel.rs`** (`crates/ui/src/lib.rs`):
+  * Implemented `SnippetsPanel` registered on existing `PANEL_QUICK_BAR` (`"kazeterm.quick_bar"`) with `Snippets` and `History` tabs, live search filter, folder chips, inline `+ New`/`Edit` form, inline parameter-fill drawer for custom `{{var}}` placeholders, and one-click `Insert` / `Run` / `Del` / `Clear` actions.
+* **Verification Results**:
+  * `cargo fmt --all -- --check`: passed (`exit 0`).
+  * `cargo clippy --workspace --all-targets -- -D warnings`: passed (`exit 0`).
+  * `cargo test --workspace`: passed (`exit 0` — `122` passed, `0` failed, `1` ignored `stress_100mb_ansi_throughput_and_scrollback_cap`).
+  * `bash scripts/ci/pure-rust-policy.sh` & `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`: passed across all 6 targets / Darwin binary links.
+  * `cargo run -p desktop -- --smoke-check`: passed (`KazeTerm 0.1.0`).
+  * Next task (**M5 Task 4**): Proceed with remaining M5 items / DoD verification (`OSC 133` + `OutlinePanel` + `SenderPanel` + keyword highlighting).

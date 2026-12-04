@@ -206,8 +206,8 @@ struct HistoryExportEnvelope {
     entries: Vec<HistoryEntry>,
 }
 
-/// Resolve the OS-appropriate default directory path for KazeTerm's persistent `history.redb`.
-pub fn default_history_path() -> PathBuf {
+/// Resolve the OS-appropriate default directory for KazeTerm's local `redb` databases.
+pub(crate) fn default_config_dir() -> PathBuf {
     let home = std::env::var("HOME").ok();
     let xdg = std::env::var("XDG_CONFIG_HOME").ok();
     let appdata = std::env::var("APPDATA").ok();
@@ -219,7 +219,11 @@ pub fn default_history_path() -> PathBuf {
         appdata.as_deref(),
         userprofile.as_deref(),
     )
-    .join("history.redb")
+}
+
+/// Resolve the OS-appropriate default directory path for KazeTerm's persistent `history.redb`.
+pub fn default_history_path() -> PathBuf {
+    default_config_dir().join("history.redb")
 }
 
 fn non_empty_str(s: Option<&str>) -> Option<&str> {
