@@ -29,6 +29,8 @@ use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tokio::task::JoinHandle;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::forward::{PortForwardManager, RemoteForwardRegistry};
+use crate::jump::JumpChainGuard;
 use crate::local_pty::SessionEventReceiver;
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -311,15 +313,17 @@ pub(crate) struct KazeSshClientHandler {
     port: u16,
     host_key_policy: HostKeyPolicy,
     forward_agent: bool,
+    remote_forwards: Arc<RemoteForwardRegistry>,
 }
 
 impl KazeSshClientHandler {
-    fn new(config: &SshConfig) -> Self {
+    fn new(config: &SshConfig, remote_forwards: Arc<RemoteForwardRegistry>) -> Self {
         Self {
             host: config.host.clone(),
             port: config.port,
             host_key_policy: config.host_key_policy.clone(),
             forward_agent: config.forward_agent,
+            remote_forwards,
         }
     }
 }
@@ -372,6 +376,38 @@ impl client::Handler for KazeSshClientHandler {
         reply.accept().await;
         tokio::spawn(async move {
             let _ = relay_agent_channel(channel).await;
+        });
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some((target_host, target_port, dialer)) = self
+            .remote_forwards
+            .resolve(connected_address, connected_port)
+            .await
+        else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Ok(mut target_stream) = dialer(target_host.as_str(), target_port).await {
+                let mut channel_stream = channel.into_stream();
+                let _ =
+                    tokio::io::copy_bidirectional(&mut channel_stream, &mut target_stream).await;
+            }
         });
         Ok(())
     }
@@ -430,7 +466,7 @@ pub(crate) type StreamFactory = Arc<
         + Sync,
 >;
 
-fn default_tcp_stream_factory() -> StreamFactory {
+pub(crate) fn default_tcp_stream_factory() -> StreamFactory {
     Arc::new(|host, port| {
         let host = host.to_owned();
         Box::pin(async move {
@@ -452,6 +488,9 @@ pub struct SshTransport {
     config: SshConfig,
     handle: Arc<RwLock<Option<Arc<Handle<KazeSshClientHandler>>>>>,
     shell_writer: Arc<Mutex<Option<ChannelWriteHalf<client::Msg>>>>,
+    remote_forwards: Arc<RemoteForwardRegistry>,
+    forward_manager: Arc<PortForwardManager>,
+    jump_chain: Mutex<Option<JumpChainGuard>>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     supervisor_task: Mutex<Option<JoinHandle<()>>>,
@@ -467,12 +506,26 @@ impl SshTransport {
         config: SshConfig,
         stream_factory: StreamFactory,
     ) -> TransportResult<(Self, SessionEventReceiver)> {
+        Self::connect_with_stream_factory_and_guard(config, stream_factory, None).await
+    }
+
+    pub(crate) async fn connect_with_stream_factory_and_guard(
+        config: SshConfig,
+        stream_factory: StreamFactory,
+        jump_chain: Option<JumpChainGuard>,
+    ) -> TransportResult<(Self, SessionEventReceiver)> {
         if config.host.trim().is_empty() {
+            if let Some(guard) = jump_chain {
+                guard.disconnect_reverse().await;
+            }
             return Err(TransportError::Connection(
                 "SSH host must not be empty".into(),
             ));
         }
         if config.username.trim().is_empty() {
+            if let Some(guard) = jump_chain {
+                guard.disconnect_reverse().await;
+            }
             return Err(TransportError::Authentication(
                 "SSH username must not be empty".into(),
             ));
@@ -483,9 +536,14 @@ impl SshTransport {
             .send(SessionEvent::StateChanged(ConnectionState::Connecting))
             .await;
 
-        let opened = match connect_and_open_shell(&config, &stream_factory).await {
+        let remote_forwards = Arc::new(RemoteForwardRegistry::new());
+        let opened = match connect_and_open_shell(&config, &stream_factory, &remote_forwards).await
+        {
             Ok(opened) => opened,
             Err(err) => {
+                if let Some(guard) = jump_chain {
+                    guard.disconnect_reverse().await;
+                }
                 let _ = event_tx
                     .send(SessionEvent::StateChanged(ConnectionState::Disconnected {
                         reason: err.to_string(),
@@ -501,6 +559,7 @@ impl SshTransport {
 
         let handle = Arc::new(RwLock::new(Some(opened.handle)));
         let shell_writer = Arc::new(Mutex::new(Some(opened.write_half)));
+        let forward_manager = Arc::new(PortForwardManager::new());
         let closed = Arc::new(AtomicBool::new(false));
         let disconnected_emitted = Arc::new(AtomicBool::new(false));
         let close_notify = Arc::new(Notify::new());
@@ -508,6 +567,7 @@ impl SshTransport {
         let supervisor_task = tokio::spawn(run_session_supervisor(SupervisorArgs {
             config: config.clone(),
             stream_factory,
+            remote_forwards: Arc::clone(&remote_forwards),
             initial_read_half: opened.read_half,
             handle: Arc::clone(&handle),
             shell_writer: Arc::clone(&shell_writer),
@@ -521,6 +581,9 @@ impl SshTransport {
             config,
             handle,
             shell_writer,
+            remote_forwards,
+            forward_manager,
+            jump_chain: Mutex::new(jump_chain),
             closed,
             close_notify,
             supervisor_task: Mutex::new(Some(supervisor_task)),
@@ -546,6 +609,18 @@ impl SshTransport {
         }
     }
 
+    pub(crate) fn handle_slot(&self) -> Arc<RwLock<Option<Arc<Handle<KazeSshClientHandler>>>>> {
+        Arc::clone(&self.handle)
+    }
+
+    pub(crate) fn remote_forwards(&self) -> Arc<RemoteForwardRegistry> {
+        Arc::clone(&self.remote_forwards)
+    }
+
+    pub(crate) fn forward_manager(&self) -> Arc<PortForwardManager> {
+        Arc::clone(&self.forward_manager)
+    }
+
     /// Returns the immutable configuration used by this transport.
     pub fn config(&self) -> &SshConfig {
         &self.config
@@ -560,6 +635,7 @@ impl SshTransport {
 struct SupervisorArgs {
     config: SshConfig,
     stream_factory: StreamFactory,
+    remote_forwards: Arc<RemoteForwardRegistry>,
     initial_read_half: ChannelReadHalf,
     handle: Arc<RwLock<Option<Arc<Handle<KazeSshClientHandler>>>>>,
     shell_writer: Arc<Mutex<Option<ChannelWriteHalf<client::Msg>>>>,
@@ -666,7 +742,9 @@ async fn run_session_supervisor(args: SupervisorArgs) {
                 return;
             }
 
-            match connect_and_open_shell(&args.config, &args.stream_factory).await {
+            match connect_and_open_shell(&args.config, &args.stream_factory, &args.remote_forwards)
+                .await
+            {
                 Ok(opened) => {
                     {
                         let mut handle_guard = args.handle.write().await;
@@ -797,9 +875,39 @@ async fn emit_disconnected_once(
     }
 }
 
+pub(crate) async fn connect_raw_client(
+    config: &SshConfig,
+    stream_factory: &StreamFactory,
+    remote_forwards: Arc<RemoteForwardRegistry>,
+) -> TransportResult<Arc<Handle<KazeSshClientHandler>>> {
+    let connect_fut = async {
+        let client_config = Arc::new(client::Config {
+            keepalive_interval: config.keepalive_interval,
+            keepalive_max: config.keepalive_max,
+            nodelay: true,
+            ..Default::default()
+        });
+
+        let stream = stream_factory(config.host.as_str(), config.port).await?;
+
+        let handler = KazeSshClientHandler::new(config, remote_forwards);
+        let mut handle = client::connect_stream(client_config, stream, handler)
+            .await
+            .map_err(map_russh_connect_error)?;
+
+        authenticate_session(&mut handle, &config.username, &config.auth).await?;
+        Ok(Arc::new(handle))
+    };
+
+    tokio::time::timeout(config.connect_timeout, connect_fut)
+        .await
+        .map_err(|_| TransportError::Timeout)?
+}
+
 async fn connect_and_open_shell(
     config: &SshConfig,
     stream_factory: &StreamFactory,
+    remote_forwards: &Arc<RemoteForwardRegistry>,
 ) -> TransportResult<OpenedSshSession> {
     let connect_fut = async {
         let client_config = Arc::new(client::Config {
@@ -811,7 +919,7 @@ async fn connect_and_open_shell(
 
         let stream = stream_factory(config.host.as_str(), config.port).await?;
 
-        let handler = KazeSshClientHandler::new(config);
+        let handler = KazeSshClientHandler::new(config, Arc::clone(remote_forwards));
         let mut handle = client::connect_stream(client_config, stream, handler)
             .await
             .map_err(map_russh_connect_error)?;
@@ -1213,6 +1321,10 @@ impl SessionTransport for SshTransport {
             return Ok(());
         }
 
+        // Stop active forwards first while the multiplexed SSH handle is still alive
+        // so server-side `cancel_tcpip_forward` requests complete cleanly.
+        self.forward_manager.stop_all().await;
+
         self.close_notify.notify_waiters();
 
         let writer = self.shell_writer.lock().await.take();
@@ -1232,6 +1344,10 @@ impl SessionTransport for SshTransport {
             let _ = task.await;
         }
 
+        if let Some(guard) = self.jump_chain.lock().await.take() {
+            guard.disconnect_reverse().await;
+        }
+
         Ok(())
     }
 }
@@ -1239,6 +1355,7 @@ impl SessionTransport for SshTransport {
 impl Drop for SshTransport {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        self.forward_manager.abort_all_sync();
         self.close_notify.notify_waiters();
         if let Ok(mut task_guard) = self.supervisor_task.try_lock()
             && let Some(task) = task_guard.take()

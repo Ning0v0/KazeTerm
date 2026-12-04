@@ -1,8 +1,12 @@
 //! [Layer 1] Depends on core-types: SSH/SFTP/LocalPTY/Serial/Telnet, ProxyJump, port forwarding, remote metrics.
 
+pub mod forward;
+pub mod jump;
 pub mod local_pty;
 pub mod ssh;
 
+pub use forward::{PortForwardHandle, PortForwardManager};
+pub use jump::{JumpHopConfig, ProxyJumpChain};
 pub use local_pty::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
 pub use ssh::{
     HostKeyInfo, HostKeyPolicy, HostKeyVerifier, ReconnectPolicy, SshAuthCredentials, SshConfig,

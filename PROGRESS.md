@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M2 in progress (Tasks 1–3 complete: encrypted `redb` vault, session tree CRUD & OpenSSH importer, pure-Rust `SshTransport`)
+* **Current Stage**: M2 in progress (Tasks 1–4 complete: encrypted `redb` vault, session tree CRUD & OpenSSH importer, pure-Rust `SshTransport`, ProxyJump & port forwarding)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -24,7 +24,7 @@
 * [x] Implement `redb` storage and `argon2` + `aes-gcm` encryption in `crates/vault`, supporting master password initialization, verification, rotation, and secure key/password access (with `zeroize` throughout).
 * [x] Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer.
 * [x] Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.
-* [ ] Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
+* [x] Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
 * [ ] Build an in-memory mock SSH server using `russh::server` in the test suite for end-to-end integration tests.
 
 ## M3: WindTerm-Style 5-Zone IDE Dock Interface
@@ -222,3 +222,17 @@
 * Multiplexing hooks for M2 Task 4 & M4: `pub(crate) async fn SshTransport::active_handle()` exposes the active `Arc<russh::client::Handle<KazeSshClientHandler>>` (for future `direct-tcpip`, port forwarding, and SFTP channels), and `pub(crate) async fn SshTransport::connect_with_stream_factory()` abstracts underlying byte streams (`TcpStream` in production; in-memory `tokio::io::duplex` streams for sandbox-safe tests and future ProxyJump channels).
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including `6` new `protocol::ssh::tests` covering exponential backoff capping, credential `Debug` redaction, in-memory `russh::server` password auth + PTY echo + resize + multiplexed `exec_oneshot` + idempotent close, Ed25519 PEM & file auth, wrong-password & strict host-key rejection, and unexpected-drop auto-reconnect), `bash scripts/ci/pure-rust-policy.sh`, and Layer 1 isolation checks.
 * Next task: M2 Task 4 — Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
+
+### 2026-12-04 — M2 Task 4: Multi-Hop ProxyJump & Port Forwarding (`crates/protocol`)
+* Zero new dependencies & Layer 1 isolation: built entirely on existing `tokio` (`net`, `io-util`), `russh 0.65.4`, and `core-types` (`PortForwardRule`, `SessionProfile`) with zero forbidden C-sys crates and `unsafe_code = "deny"`. `cargo tree -p protocol --depth 1 -e normal` remains strictly `core-types`, `portable-pty`, `russh`, `tokio`, and `zeroize`.
+* Multi-hop ProxyJump (`crates/protocol/src/jump.rs`, re-exported at `protocol` root):
+  * `JumpHopConfig` (`new`, `from_profile`, `with_port`, `with_auth`, `with_host_key_policy`, `with_keepalive`, `with_connect_timeout`) and `ProxyJumpChain` (`new`, `push`, `is_empty`, `len`, `connect`).
+  * `SshTransport::connect_via_jump_chain(hops, target)`: delegates directly when `hops` is empty; otherwise connects `hop[0]`, chains each subsequent hop through `channel_open_direct_tcpip` on the preceding `Handle`, tunnels `target` over the innermost hop via `connect_with_stream_factory_and_guard`, keeps all intermediate handles alive in `JumpChainGuard`, and disconnects hops in reverse order (`innermost -> outermost`, awaiting handle close) on `SshTransport::close()` or failed setup.
+* Multiplexed port forwarding & RFC 1928 SOCKS5 (`crates/protocol/src/forward.rs`, re-exported at `protocol` root):
+  * `PortForwardHandle` (`rule`, `bound_addr` for ephemeral `bind_port: 0`, `remote_port` assigned by server, `is_stopped`, idempotent `stop`) and `PortForwardManager` (`new`, `register`, `active_count`, `stop_all` invoked by `SshTransport::close()`, sync abort on `Drop`).
+  * `SshTransport::start_port_forward(rule: PortForwardRule)`:
+    * `Local` (`-L`): binds local `TcpListener` and tunnels accepted streams via `channel_open_direct_tcpip` + `tokio::io::copy_bidirectional`.
+    * `Remote` (`-R`): requests `handle.tcpip_forward(...)`, registers target mapping in `RemoteForwardRegistry` handled by `KazeSshClientHandler::server_channel_open_forwarded_tcpip`, and calls `cancel_tcpip_forward` on `stop()` / `close()`.
+    * `Dynamic` (`-D`): pure-Rust RFC 1928 SOCKS5 `NO AUTH` (`0x05`/`0x00`) + `CONNECT` (`0x01`) supporting IPv4 (`0x01`), Domain (`0x03`), and IPv6 (`0x04`) over `channel_open_direct_tcpip` (returning RFC 1928 error codes on unsupported auth/command/address type).
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`64` non-ignored tests passed including `17` in `protocol`: `7` new forwarding & ProxyJump tests covering SOCKS5 IPv4/Domain/IPv6 + rejection cases, Local forward + bound addr, Remote forward + `forwarded-tcpip` + `cancel_tcpip_forward`, Dynamic SOCKS5 + close cleanup, empty ProxyJump delegation, and 2-hop `bastion1 -> bastion2 -> target` PTY + `exec_oneshot` + reverse teardown), `bash scripts/ci/pure-rust-policy.sh` (`3056` entries across 6 targets, clean), and `PROTOCOL ISOLATION CLEAN`.
+* Next task: M2 Task 5 — Build an end-to-end M2 integration suite (Vault + `OpenSshImport` + `ProxyJump` + `PortForward` + `SshTransport` mock server harness) and run binary dynamic-link / secret-hygiene audits to close out M2.
