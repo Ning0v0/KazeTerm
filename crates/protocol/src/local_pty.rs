@@ -479,6 +479,14 @@ mod tests {
 
     use super::*;
 
+    /// ConPTY emits a cursor-position query (`ESC[6n`) during startup and blocks the
+    /// child until it receives a reply. A real terminal engine answers this; these
+    /// transport-level tests have no engine attached, so simulate the terminal on Windows.
+    #[cfg(windows)]
+    fn contains_dsr(bytes: &[u8]) -> bool {
+        bytes.windows(4).any(|window| window == b"\x1b[6n")
+    }
+
     #[test]
     fn default_shell_resolution_and_override() {
         let default_cfg = LocalPtyConfig::default();
@@ -499,13 +507,15 @@ mod tests {
             .with_program("cmd.exe")
             .with_args(["/C", "echo KAZETERM_PTY_OK"]);
 
-        let (_transport, mut events) =
+        let (transport, mut events) =
             LocalPtyTransport::spawn(config).expect("spawn short-lived PTY");
 
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             let mut saw_connected = false;
             let mut saw_disconnected = false;
             let mut output = Vec::new();
+            #[cfg(windows)]
+            let mut replied_dsr = false;
 
             while let Some(event) = events.recv().await {
                 match event {
@@ -514,6 +524,11 @@ mod tests {
                     }
                     SessionEvent::Output(bytes) => {
                         output.extend_from_slice(&bytes);
+                        #[cfg(windows)]
+                        if !replied_dsr && contains_dsr(&output) {
+                            let _ = transport.send_input(Bytes::from_static(b"\x1b[1;1R")).await;
+                            replied_dsr = true;
+                        }
                     }
                     SessionEvent::StateChanged(ConnectionState::Disconnected { .. }) => {
                         saw_disconnected = true;
@@ -531,6 +546,8 @@ mod tests {
         })
         .await
         .expect("PTY output test timed out");
+
+        transport.close().await.expect("close short-lived PTY");
 
         assert!(result.0, "expected Connected event");
         assert!(result.1, "expected Disconnected event");
@@ -570,9 +587,16 @@ mod tests {
 
         let output = tokio::time::timeout(Duration::from_secs(5), async {
             let mut acc = Vec::new();
+            #[cfg(windows)]
+            let mut replied_dsr = false;
             while let Some(event) = events.recv().await {
                 if let SessionEvent::Output(bytes) = event {
                     acc.extend_from_slice(&bytes);
+                    #[cfg(windows)]
+                    if !replied_dsr && contains_dsr(&acc) {
+                        let _ = transport.send_input(Bytes::from_static(b"\x1b[1;1R")).await;
+                        replied_dsr = true;
+                    }
                     if String::from_utf8_lossy(&acc).contains("KAZETERM_INPUT_OK") {
                         break;
                     }
