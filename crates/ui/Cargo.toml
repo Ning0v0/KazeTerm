@@ -13,6 +13,8 @@ protocol.workspace = true
 term-engine.workspace = true
 intelligence.workspace = true
 gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

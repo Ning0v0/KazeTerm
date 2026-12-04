@@ -301,6 +301,15 @@ impl TerminalView {
         &self.engine
     }
 
+    /// Abort the output pump and asynchronously close the underlying transport immediately.
+    pub fn close_transport(&self) {
+        self.pump_task.abort();
+        let transport = Arc::clone(&self.transport);
+        tokio_handle().spawn(async move {
+            let _ = transport.close().await;
+        });
+    }
+
     fn send_bytes(&self, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;

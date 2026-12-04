@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M2 complete (ready for M3: WindTerm-style 5-zone IDE Dock workspace)
+* **Current Stage**: M3 in progress (Task 1 complete: 5-region `gpui-component` IDE Dock workspace & `layout.json` persistence)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -29,7 +29,7 @@
 
 ## M3: WindTerm-Style 5-Zone IDE Dock Interface
 
-* [ ] Integrate the `gpui-component` Dock system to construct a collapsible, draggable, serializable 5-zone layout (left/center/right/bottom).
+* [x] Integrate the `gpui-component` Dock system to construct a collapsible, draggable, serializable 5-zone layout (left/center/right/bottom).
 * [ ] Implement tab group coloring, nested multi-pane splitting, frameless titlebar, and built-in themes (Dark / Light / Dracula / OneDark).
 * [ ] Implement the left Session Manager tree panel (add/edit/drag categorization/live filter search) and double-click to connect.
 * [ ] Implement a global keybinding dispatcher (supporting export/customization) and Command Palette.
@@ -250,3 +250,12 @@
   * Local `otool -L target/debug/kazeterm` audit passed (21 macOS system frameworks/dylibs: `CoreServices`, `ApplicationServices`, `CoreFoundation`, `CoreVideo`, `Carbon`, `AppKit`, `Foundation`, `libSystem.B.dylib`, `libobjc.A.dylib`, `CoreText`, `Security`, `UserNotifications`, `CoreGraphics`, `CoreData`, `CoreImage`, `CloudKit`, `QuartzCore`, `UniformTypeIdentifiers`, `Metal`, `libiconv.2.dylib`, `ColorSync` — zero forbidden libraries).
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`66` non-ignored tests passing across all crates + `1` explicit `#[ignore]` 100 MiB stress test), `bash scripts/ci/pure-rust-policy.sh` (`3056` target-crate entries scanned across 6 targets), `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), YAML syntax check, and DAG tree audit.
 * Next task (**M3 Task 1**): Integrate the `gpui-component` Dock system in `crates/ui` to construct a collapsible, draggable, serializable 5-zone IDE layout (`left`/`center`/`right`/`bottom`), connecting `VaultStore`, `SshTransport`, and `TerminalEngine`.
+
+### 2026-12-04 — M3 Task 1: 5-Region `gpui-component` IDE Dock Workspace & Layout Persistence (`crates/ui`)
+* Workspace dependencies & DAG preservation: added `serde.workspace = true` and `serde_json.workspace = true` in `crates/ui/Cargo.toml` (`[dependencies]` keeps `gpui-kit` strictly confined to Layer 3; `core-types`, `vault`, `protocol`, `term-engine`, and `intelligence` remain completely free of `gpui*` and `ui` normal deps do not pull `russh`).
+* 5-region IDE Dock architecture (`crates/ui/src/workspace/`):
+  * `layout.rs`: defines `WORKSPACE_LAYOUT_VERSION = 1`, `DOCK_AREA_ID = "kazeterm-workspace"`, `ALL_PANEL_DESCRIPTORS` covering all 7 unique panel IDs (`kazeterm.terminal`, `kazeterm.sessions`, `kazeterm.sftp`, `kazeterm.outline`, `kazeterm.quick_bar`, `kazeterm.sender`, `kazeterm.transfers`), `default_dock_area_state()` (Left open `260px`, Right collapsed `260px`, Bottom collapsed `200px`, Center with `"Local Shell 1"`), cross-platform `resolve_config_dir_for` / `default_config_dir()` (macOS `~/Library/Application Support/KazeTerm`, Linux `$XDG_CONFIG_HOME/kazeterm` / `~/.config/kazeterm`, Windows `%APPDATA%\KazeTerm`), and atomic temp-file-rename `WorkspaceLayoutStore` (`default_location`, `at_path`, `save`, `load`, `load_or_default`, `clear`) with schema/version validation and fallback to default layout on missing/corrupted files.
+  * `panels.rs`: implements `TerminalPanel` (`BasePanel` + `gpui_component::dock::Panel`, closable & zoomable, spawns live `LocalPtyTransport` + `TerminalView`, focuses terminal on activation, calls `TerminalView::close_transport()` in `BasePanel::on_removed` so tab closes do not leak PTYs, serializes `"title"` in `dump()` and respawns a fresh shell on load), 6 typed placeholder panels (`SessionManagerPanel`, `SftpExplorerPanel`, `OutlinePanel`, `QuickBarPanel`, `SenderPanel`, `TransferQueuePanel`), and `register_workspace_panels()` wrapping all builders in `panel_handle(...)` so `DockSkin` retains full tab presentation.
+  * `status_bar.rs` & `mod.rs`: `WorkspaceView` wraps `DockSkin::dock_area` (with `PanelStyle::TabBar`, close buttons, and dock toggle buttons), renders the slim top header (`"KazeTerm"`, `"+ New Local Tab"`, Left/Bottom/Right dock toggle buttons, `"Reset Layout"`, quit hint), subscribes to `DockEvent::LayoutChanged` for 250ms debounced atomic persistence, and renders the bottom `render_status_bar` footer showing dock visibility badges (`L`/`B`/`R`), `OS / ARCH`, live `scale_factor`, active terminal `cols × rows`, and tab count. Updated `KazeTermRootView` (`crates/ui/src/app.rs`) to host `WorkspaceView` inside `gpui_kit::open_window` (already Root-wrapped by `gpui-kit`) while preserving `Quit` (`Cmd+Q` / `Ctrl+Q`).
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`70` non-ignored tests passing including `4` new `ui::workspace::layout::tests`), `bash scripts/ci/pure-rust-policy.sh`, `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
+* Next task (**M3 Task 2**): Implement tab group coloring, nested multi-pane splitting UX enhancements, frameless titlebar integration, and built-in themes (Dark / Light / Dracula / OneDark).

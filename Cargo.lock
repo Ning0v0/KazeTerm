@@ -8163,6 +8163,8 @@ dependencies = [
  "memory-stats",
  "protocol",
  "russh",
+ "serde",
+ "serde_json",
  "tempfile",
  "term-engine",
  "tokio",
