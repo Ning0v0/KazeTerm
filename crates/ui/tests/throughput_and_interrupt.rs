@@ -106,6 +106,10 @@ fn concurrent_4mb_throughput_scrollback_cap_and_frame_pacing() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY on hosted Windows runners does not translate ETX (0x03) into CTRL_C_EVENT"
+)]
 async fn ctrl_c_interrupts_streaming_pty_promptly() {
     #[cfg(unix)]
     let config = LocalPtyConfig::new().with_program("/bin/sh").with_args([
