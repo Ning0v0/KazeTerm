@@ -498,13 +498,16 @@ mod tests {
         let hops = vec![
             JumpHopConfig::new("bastion1.example", "jump1")
                 .with_port(22)
+                .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
                 .with_auth(SshAuthCredentials::Password(SecretString::new("pw-1"))),
             JumpHopConfig::new("bastion2.internal", "jump2")
                 .with_port(2222)
+                .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
                 .with_auth(SshAuthCredentials::Password(SecretString::new("pw-2"))),
         ];
         let target = SshConfig::new("10.20.30.40", "app")
             .with_port(22)
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
             .with_auth(SshAuthCredentials::Password(SecretString::new("pw-target")));
 
         let (transport, mut events) = tokio::time::timeout(
@@ -617,6 +620,7 @@ mod tests {
         });
 
         let target = SshConfig::new("direct.local", "u")
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
             .with_auth(SshAuthCredentials::Password(SecretString::new("p")));
 
         let (transport, _events) = SshTransport::connect_via_jump_chain_with_stream_factory(

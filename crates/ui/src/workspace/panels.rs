@@ -1,9 +1,11 @@
 //! Dockable workspace panels registered with `gpui-component`'s `DockArea`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use core_types::{RemoteMetrics, SessionId, SessionTransport, TabColor, new_session_id};
+use core_types::{
+    ConnectionState, RemoteMetrics, SessionId, SessionTransport, TabColor, new_session_id,
+};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Window,
@@ -21,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use term_engine::{TerminalConfig, TerminalEngine};
 
 use crate::terminal_palette::rgb_bytes;
-use crate::terminal_view::TerminalView;
+use crate::terminal_view::{SessionStateHook, TerminalView};
 use crate::workspace::layout::{
     PANEL_OUTLINE, PANEL_QUICK_BAR, PANEL_SENDER, PANEL_SESSIONS, PANEL_SFTP, PANEL_TERMINAL,
     PANEL_TRANSFERS,
@@ -250,9 +252,39 @@ impl TerminalPanel {
         self.metrics_monitor = Some(monitor);
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
         let panel_title = self.title.to_string();
+        let sftp_ctx = cx
+            .try_global::<WorkspaceSftpHandle>()
+            .map(|h| Arc::clone(&h.ctx));
+        let hook_session_id = self.session_id;
+        let hook_transport = Arc::clone(&transport);
+        let saw_reconnecting = Arc::new(AtomicBool::new(false));
+        let state_hook: Option<SessionStateHook> = sftp_ctx.map(|ctx| {
+            Arc::new(move |state: &ConnectionState| match state {
+                ConnectionState::Reconnecting { .. } => {
+                    saw_reconnecting.store(true, Ordering::Release);
+                    ctx.handle_session_reconnecting(hook_session_id);
+                }
+                ConnectionState::Connected => {
+                    if saw_reconnecting.swap(false, Ordering::AcqRel) {
+                        ctx.handle_session_reconnected(
+                            hook_session_id,
+                            Arc::clone(&hook_transport),
+                        );
+                    }
+                }
+                ConnectionState::Connecting | ConnectionState::Disconnected { .. } => {}
+            }) as SessionStateHook
+        });
+
         let view = cx.new(|cx| {
-            TerminalView::new(Arc::clone(&engine), Arc::clone(&transport), events, cx)
-                .with_session_label(panel_title)
+            TerminalView::new_with_state_hook(
+                Arc::clone(&engine),
+                Arc::clone(&transport),
+                events,
+                state_hook,
+                cx,
+            )
+            .with_session_label(panel_title)
         });
         let fh = view.read(cx).focus_handle().clone();
         self.content = TerminalPanelContent::Live(view);

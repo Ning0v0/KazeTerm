@@ -49,7 +49,7 @@ use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_work
 use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::sender_panel::{BroadcastTargetInfo, SendTarget, resolve_broadcast_targets};
 use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
-use self::session_manager::{SessionManagerPanel, WorkspaceVaultHandle};
+use self::session_manager::{SessionManagerPanel, VaultIdleLockMonitor, WorkspaceVaultHandle};
 use self::sftp_explorer::{ActiveSftpContext, WorkspaceSftpHandle};
 use self::status_bar::{RemoteMetricsSummary, StatusBarSnapshot, render_status_bar};
 use self::titlebar::{TitleBarState, render_workspace_titlebar};
@@ -81,6 +81,7 @@ pub struct WorkspaceView {
     settings_store: AppSettingsStore,
     keybinding_store: KeybindingStore,
     vault: Result<Arc<VaultStore>, String>,
+    vault_idle_lock: Arc<VaultIdleLockMonitor>,
     sftp_ctx: Arc<ActiveSftpContext>,
     transfer_manager: Arc<TransferManager>,
     _remote_edit_manager: Arc<RemoteEditManager>,
@@ -122,6 +123,7 @@ impl WorkspaceView {
         let vault = VaultStore::open(default_vault_path())
             .map(Arc::new)
             .map_err(|err| format!("Failed to open session vault: {err}"));
+        let vault_idle_lock = Arc::new(VaultIdleLockMonitor::new(settings.vault_auto_lock_secs));
         let sftp_ctx = ActiveSftpContext::new();
         sftp_ctx.configure_settings(settings.sftp_follow_cwd, settings_store.clone());
         let transfer_manager = TransferManager::with_default_runtime();
@@ -135,6 +137,7 @@ impl WorkspaceView {
         cx.set_global(WorkspaceVaultHandle {
             store: vault.clone(),
             workspace: workspace_weak.clone(),
+            idle_lock: Arc::clone(&vault_idle_lock),
         });
         cx.set_global(WorkspaceSftpHandle {
             ctx: Arc::clone(&sftp_ctx),
@@ -202,6 +205,9 @@ impl WorkspaceView {
                         return false;
                     };
                     ws.update(cx, |ws, cx| {
+                        if let Ok(store) = &ws.vault {
+                            ws.vault_idle_lock.check_and_lock(store);
+                        }
                         let sig = ws.status_bar_signature(cx);
                         if last_sig.as_ref() != Some(&sig) {
                             last_sig = Some(sig);
@@ -223,6 +229,7 @@ impl WorkspaceView {
             settings_store,
             keybinding_store,
             vault,
+            vault_idle_lock,
             sftp_ctx,
             transfer_manager,
             _remote_edit_manager: remote_edit_manager,
@@ -265,6 +272,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.vault_idle_lock.record_activity();
         let store = self.vault.as_ref().map_err(Clone::clone)?;
         let profile = store
             .get_session(session_id)
@@ -472,11 +480,13 @@ impl WorkspaceView {
     pub fn set_theme(&mut self, theme_id: ThemeId, cx: &mut Context<Self>) {
         self.active_theme = theme_id;
         apply_theme(theme_id, cx);
+        let existing = self.settings_store.load_or_default();
         let _ = self.settings_store.save(&AppSettings {
             theme: theme_id,
             sftp_follow_cwd: self.sftp_ctx.follow_cwd(),
             autocomplete_enabled: self.intelligence.autocomplete_enabled(),
             keyword_highlighting_enabled: self.keyword_highlighting_enabled(),
+            vault_auto_lock_secs: existing.vault_auto_lock_secs,
         });
         cx.notify();
     }

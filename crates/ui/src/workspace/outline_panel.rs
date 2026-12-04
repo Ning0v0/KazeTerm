@@ -129,7 +129,6 @@ impl HistoryOutlinePanel {
 
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(OUTLINE_POLL_INTERVAL).await;
                 let keep_going = cx.update(|cx| {
                     let Some(panel) = this.upgrade() else {
                         return false;
@@ -142,17 +141,16 @@ impl HistoryOutlinePanel {
                 if !keep_going {
                     break;
                 }
+                cx.background_executor().timer(OUTLINE_POLL_INTERVAL).await;
             }
         });
 
-        let mut panel = Self {
+        Self {
             focus_handle: cx.focus_handle(),
             workspace,
             snapshot: OutlineSnapshot::new(),
             _poll_task: poll_task,
-        };
-        panel.refresh_from_workspace(cx);
-        panel
+        }
     }
 
     fn refresh_from_workspace(&mut self, cx: &mut Context<Self>) {

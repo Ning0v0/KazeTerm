@@ -270,6 +270,13 @@ fn default_true() -> bool {
     true
 }
 
+/// Default vault auto-lock timeout (`15` minutes = `900` seconds). `0` disables auto-lock.
+pub const DEFAULT_VAULT_AUTO_LOCK_SECS: u64 = 900;
+
+const fn default_vault_auto_lock_secs() -> u64 {
+    DEFAULT_VAULT_AUTO_LOCK_SECS
+}
+
 /// Persistent user preferences stored in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -281,6 +288,8 @@ pub struct AppSettings {
     pub autocomplete_enabled: bool,
     #[serde(default = "default_true")]
     pub keyword_highlighting_enabled: bool,
+    #[serde(default = "default_vault_auto_lock_secs")]
+    pub vault_auto_lock_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -290,6 +299,7 @@ impl Default for AppSettings {
             sftp_follow_cwd: true,
             autocomplete_enabled: true,
             keyword_highlighting_enabled: true,
+            vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
         }
     }
 }
@@ -418,12 +428,13 @@ mod tests {
                 sftp_follow_cwd: theme != ThemeId::Dark,
                 autocomplete_enabled: theme != ThemeId::Light,
                 keyword_highlighting_enabled: theme != ThemeId::Dracula,
+                vault_auto_lock_secs: 600,
             };
             store.save(&settings).expect("save settings");
             assert_eq!(store.load(), Some(settings));
         }
 
-        // Existing settings.json omitting new fields must deserialize with defaults `true`.
+        // Existing settings.json omitting new fields must deserialize with defaults.
         std::fs::write(&path, br#"{"theme":"dracula"}"#).expect("write legacy settings");
         assert_eq!(
             store.load(),
@@ -432,6 +443,7 @@ mod tests {
                 sftp_follow_cwd: true,
                 autocomplete_enabled: true,
                 keyword_highlighting_enabled: true,
+                vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
             })
         );
 

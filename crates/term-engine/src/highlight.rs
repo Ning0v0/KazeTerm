@@ -112,7 +112,7 @@ impl HighlightEngine {
         }
     }
 
-    /// Construct a [`HighlightEngine`] seeded with KazeTerm's 5 built-in log/telemetry rules.
+    /// Construct a [`HighlightEngine`] seeded with KazeTerm's 6 built-in log/telemetry rules.
     pub fn with_defaults() -> Self {
         let mut engine = Self::empty();
         let builtins = [
@@ -144,6 +144,17 @@ impl HighlightEngine {
                 pattern: r"(?i)\b(?:INFO|OK|SUCCESS)\b".to_owned(),
                 style: HighlightStyle {
                     fg: Some(HighlightRgb::new(86, 211, 100)),
+                    bg: None,
+                    bold: false,
+                },
+                enabled: true,
+            },
+            HighlightRuleConfig {
+                id: "builtin.url".to_owned(),
+                name: "URL".to_owned(),
+                pattern: r#"\bhttps?://[^\s<>"'\)\]\},;]+"#.to_owned(),
+                style: HighlightStyle {
+                    fg: Some(HighlightRgb::new(88, 166, 255)),
                     bg: None,
                     bold: false,
                 },
@@ -451,5 +462,38 @@ mod tests {
         assert!(engine.remove_rule("custom.trace"));
         assert!(!engine.remove_rule("custom.trace"));
         assert!(engine.match_row(&row).is_empty());
+    }
+
+    #[test]
+    fn builtin_url_rule_matches_http_and_https_with_utf8_columns() {
+        let row = snap_row_for(
+            "打开 https://kazeterm.dev/docs?v=1#top 或 http://10.0.0.1:8080/ok 完成",
+            90,
+        );
+        // "打开 " -> [0..5)
+        // "https://kazeterm.dev/docs?v=1#top" -> 33 cols [5..38)
+        // " 或 " -> 4 cols [38..42)
+        // "http://10.0.0.1:8080/ok" -> 23 cols [42..65)
+        let engine = HighlightEngine::with_defaults();
+        assert_eq!(engine.rules().len(), 6);
+        let spans: Vec<_> = engine
+            .match_row(&row)
+            .into_iter()
+            .filter(|s| s.style.fg == Some(HighlightRgb::new(88, 166, 255)))
+            .collect();
+        assert_eq!(spans.len(), 2, "expected 2 URL spans, got: {spans:?}");
+        assert_eq!((spans[0].start_col, spans[0].end_col), (5, 38));
+        assert_eq!((spans[1].start_col, spans[1].end_col), (42, 65));
+
+        let styles = engine.resolve_row_styles(&row);
+        assert_eq!(
+            styles[5].and_then(|s| s.fg),
+            Some(HighlightRgb::new(88, 166, 255))
+        );
+        // Embedded IP inside URL should retain URL highlight priority.
+        assert_eq!(
+            styles[49].and_then(|s| s.fg),
+            Some(HighlightRgb::new(88, 166, 255))
+        );
     }
 }

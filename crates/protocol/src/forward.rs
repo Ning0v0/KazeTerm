@@ -293,6 +293,39 @@ impl PortForwardManager {
         }
     }
 
+    /// Re-register active remote (`-R`) forwards on a freshly reconnected SSH handle.
+    pub(crate) async fn reregister_remote_forwards(
+        &self,
+        new_handle: &Handle<KazeSshClientHandler>,
+    ) {
+        let remote_targets: Vec<(String, u16)> = {
+            let mut guard = self.handles.lock().await;
+            guard.retain(|existing| !existing.is_stopped());
+            guard
+                .iter()
+                .filter_map(|handle| match &handle.inner.runtime {
+                    ForwardRuntime::Remote {
+                        bind_address,
+                        effective_port,
+                        ..
+                    } => Some((bind_address.clone(), *effective_port)),
+                    ForwardRuntime::LocalOrDynamic { .. } => None,
+                })
+                .collect()
+        };
+
+        for (bind_address, effective_port) in remote_targets {
+            if let Err(err) = new_handle
+                .tcpip_forward(bind_address.clone(), u32::from(effective_port))
+                .await
+            {
+                eprintln!(
+                    "warn: failed to re-register remote port forward {bind_address}:{effective_port} after SSH reconnect: {err}"
+                );
+            }
+        }
+    }
+
     pub(crate) fn abort_all_sync(&self) {
         if let Ok(mut guard) = self.handles.try_lock() {
             for handle in guard.drain(..) {
@@ -978,7 +1011,7 @@ mod tests {
 
         let config = SshConfig::new("127.0.0.1", "fwd")
             .with_auth(SshAuthCredentials::Password(SecretString::new("pw")))
-            .with_host_key_policy(HostKeyPolicy::AcceptNew);
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll);
 
         SshTransport::connect_with_stream_factory(config, factory)
             .await

@@ -162,7 +162,6 @@ impl SenderPanel {
 
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(SENDER_POLL_INTERVAL).await;
                 let keep_going = cx.update(|cx| {
                     let Some(panel) = this.upgrade() else {
                         return false;
@@ -175,10 +174,11 @@ impl SenderPanel {
                 if !keep_going {
                     break;
                 }
+                cx.background_executor().timer(SENDER_POLL_INTERVAL).await;
             }
         });
 
-        let mut panel = Self {
+        Self {
             focus_handle: cx.focus_handle(),
             workspace,
             editor,
@@ -189,9 +189,7 @@ impl SenderPanel {
             counts: (0, 0, 0),
             _subscriptions: vec![sub],
             _poll_task: poll_task,
-        };
-        panel.refresh_counts(cx);
-        panel
+        }
     }
 
     fn refresh_counts(&mut self, cx: &mut Context<Self>) {

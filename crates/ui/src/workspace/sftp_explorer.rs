@@ -392,6 +392,51 @@ impl ActiveSftpContext {
         self.bump_generation();
     }
 
+    /// Drop any stale cached SFTP client for `session_id` while SSH is reconnecting.
+    pub fn handle_session_reconnecting(&self, session_id: SessionId) {
+        {
+            let mut guard = self.inner.lock().expect("active sftp lock");
+            guard.cache.remove(&session_id);
+            if let Some((_, title)) = guard
+                .active_session
+                .as_ref()
+                .filter(|(id, _)| *id == session_id)
+                .cloned()
+            {
+                guard.connecting_sessions.insert(session_id, title);
+            }
+        }
+        self.bump_generation();
+    }
+
+    /// Evict stale cached SFTP state after SSH reconnects and re-open SFTP if `session_id` is active.
+    pub fn handle_session_reconnected(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        transport: Arc<dyn SessionTransport>,
+    ) {
+        let should_open = {
+            let mut guard = self.inner.lock().expect("active sftp lock");
+            guard.cache.remove(&session_id);
+            guard.connecting_sessions.remove(&session_id);
+            let is_active = guard
+                .active_session
+                .as_ref()
+                .is_some_and(|(id, _)| *id == session_id);
+            if is_active {
+                guard.cache.insert(session_id, CachedSftpState::Opening);
+                true
+            } else {
+                false
+            }
+        };
+        self.bump_generation();
+
+        if should_open {
+            self.spawn_open_sftp(session_id, transport);
+        }
+    }
+
     pub fn active_snapshot(&self) -> ActiveSftpSnapshot {
         let guard = self.inner.lock().expect("active sftp lock");
         let Some((session_id, title)) = guard.active_session.clone() else {
@@ -1917,5 +1962,74 @@ mod tests {
         let loaded = store.load().expect("reload settings");
         assert_eq!(loaded.theme, crate::theme::ThemeId::Dracula);
         assert!(!loaded.sftp_follow_cwd);
+    }
+
+    #[tokio::test]
+    async fn active_sftp_context_evicts_and_reopens_handle_on_reconnect() {
+        use core_types::{Bytes, SftpClient, TerminalSize, TransportResult, async_trait};
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingSftpTransport {
+            opens: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl SessionTransport for CountingSftpTransport {
+            async fn send_input(&self, _data: Bytes) -> TransportResult<()> {
+                Ok(())
+            }
+            async fn resize(&self, _size: TerminalSize) -> TransportResult<()> {
+                Ok(())
+            }
+            async fn exec_oneshot(&self, _command: &str) -> TransportResult<String> {
+                Ok(String::new())
+            }
+            async fn open_sftp(&self) -> TransportResult<Option<Box<dyn SftpClient>>> {
+                self.opens.fetch_add(1, Ordering::AcqRel);
+                Ok(None)
+            }
+            async fn close(&self) -> TransportResult<()> {
+                Ok(())
+            }
+        }
+
+        let sid = uuid::Uuid::new_v4();
+        let transport_impl = Arc::new(CountingSftpTransport {
+            opens: AtomicUsize::new(0),
+        });
+        let transport: Arc<dyn SessionTransport> = transport_impl.clone();
+        let ctx = ActiveSftpContext::new();
+
+        ctx.set_active_session(sid, "prod".to_owned(), Arc::clone(&transport));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while transport_impl.opens.load(Ordering::Acquire) < 1
+                || matches!(
+                    ctx.active_snapshot(),
+                    ActiveSftpSnapshot::OpeningSftp { .. }
+                )
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial open_sftp completed");
+
+        let gen_before = ctx.generation();
+        ctx.handle_session_reconnecting(sid);
+        assert!(ctx.generation() > gen_before);
+        assert!(matches!(
+            ctx.active_snapshot(),
+            ActiveSftpSnapshot::ConnectingTerminal { .. }
+        ));
+
+        ctx.handle_session_reconnected(sid, transport);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while transport_impl.opens.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconnected open_sftp triggered");
+        assert_eq!(transport_impl.opens.load(Ordering::Acquire), 2);
     }
 }

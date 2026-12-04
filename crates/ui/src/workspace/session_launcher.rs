@@ -8,7 +8,7 @@ use core_types::{
     AuthMethod, PortForwardRule, ProtocolKind, SecretString, SessionId, SessionProfile, TabColor,
     VaultError,
 };
-use protocol::{JumpHopConfig, SshConfig};
+use protocol::{JumpHopConfig, ReconnectPolicy, SshConfig};
 use vault::{VaultStatus, VaultStore};
 
 use crate::workspace::layout::default_config_dir;
@@ -120,7 +120,8 @@ pub fn resolve_ssh_launch_plan(
     }
 
     let (secret, passphrase) = resolve_profile_secrets(vault, &profile)?;
-    let mut target = SshConfig::from_profile(&profile, secret, passphrase);
+    let mut target = SshConfig::from_profile(&profile, secret, passphrase)
+        .with_reconnect(ReconnectPolicy::default_exponential());
     if target.username.trim().is_empty() {
         target.username = default_username();
     }
@@ -311,6 +312,7 @@ mod tests {
             }
             other => panic!("expected PrivateKeyFile auth, got {other:?}"),
         }
+        assert!(key_plan.target.reconnect.enabled);
         assert!(!format!("{key_plan:?}").contains(secret_pass));
     }
 

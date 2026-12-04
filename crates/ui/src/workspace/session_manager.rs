@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_types::{
     AuthMethod, ProtocolKind, SecretString, SessionId, SessionProfile, TabColor, VaultResult,
@@ -11,29 +13,105 @@ use core_types::{
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     Global, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
+    Window,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
         input::{Input, InputEvent, InputState},
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use vault::{
     FolderNode, ImportReport, SessionTree, VaultStatus, VaultStore, format_folder_path,
     parse_folder_path,
 };
 
+use crate::terminal_view::tokio_handle;
 use crate::workspace::WorkspaceView;
 use crate::workspace::layout::PANEL_SESSIONS;
 use crate::workspace::panels::{next_tab_color, tab_color_label, tab_color_to_hsla};
 use crate::workspace::session_launcher::default_openssh_config_path;
 
+fn epoch_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Lock-free activity timer enforcing automatic master-key locking after `timeout_secs` of idle time.
+#[derive(Debug)]
+pub struct VaultIdleLockMonitor {
+    last_activity_secs: AtomicU64,
+    timeout_secs: AtomicU64,
+    lock_generation: AtomicU64,
+}
+
+impl VaultIdleLockMonitor {
+    pub fn new(timeout_secs: u64) -> Self {
+        Self::with_clock(timeout_secs, epoch_secs_now())
+    }
+
+    pub fn with_clock(timeout_secs: u64, now_secs: u64) -> Self {
+        Self {
+            last_activity_secs: AtomicU64::new(now_secs),
+            timeout_secs: AtomicU64::new(timeout_secs),
+            lock_generation: AtomicU64::new(0),
+        }
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout_secs.load(Ordering::Acquire)
+    }
+
+    pub fn set_timeout_secs(&self, timeout_secs: u64) {
+        self.timeout_secs.store(timeout_secs, Ordering::Release);
+    }
+
+    pub fn lock_generation(&self) -> u64 {
+        self.lock_generation.load(Ordering::Acquire)
+    }
+
+    pub fn record_activity(&self) {
+        self.record_activity_at(epoch_secs_now());
+    }
+
+    pub fn record_activity_at(&self, now_secs: u64) {
+        self.last_activity_secs.store(now_secs, Ordering::Release);
+    }
+
+    /// Lock `store` if the vault is currently unlocked and idle time meets `timeout_secs`.
+    pub fn check_and_lock(&self, store: &VaultStore) -> bool {
+        self.check_and_lock_at(store, epoch_secs_now())
+    }
+
+    pub fn check_and_lock_at(&self, store: &VaultStore, now_secs: u64) -> bool {
+        let timeout = self.timeout_secs.load(Ordering::Acquire);
+        if timeout == 0 {
+            return false;
+        }
+        let last = self.last_activity_secs.load(Ordering::Acquire);
+        if now_secs.saturating_sub(last) < timeout {
+            return false;
+        }
+        if store.status().ok() != Some(VaultStatus::Unlocked) {
+            return false;
+        }
+        store.lock();
+        self.last_activity_secs.store(now_secs, Ordering::Release);
+        self.lock_generation.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+}
+
 /// Workspace-level singleton handle sharing one opened [`VaultStore`] across panels.
 pub(crate) struct WorkspaceVaultHandle {
     pub store: Result<Arc<VaultStore>, String>,
     pub workspace: WeakEntity<WorkspaceView>,
+    pub idle_lock: Arc<VaultIdleLockMonitor>,
 }
 
 impl Global for WorkspaceVaultHandle {}
@@ -133,6 +211,138 @@ pub fn collect_all_tags(sessions: &[SessionProfile]) -> Vec<String> {
     tags
 }
 
+/// Precomputed tree snapshot loaded off the GPUI UI thread for [`SessionManagerPanel`].
+#[derive(Debug, Clone)]
+pub struct SessionManagerSnapshot {
+    pub vault_status: VaultStatus,
+    pub all_sessions: Vec<SessionProfile>,
+    pub available_tags: Vec<String>,
+    pub next_selected_tag: Option<String>,
+    pub rows: Vec<SessionTreeRow>,
+}
+
+/// Load vault status, session profiles, tag chips, and visible tree rows (blocking-safe helper).
+pub fn load_session_manager_snapshot(
+    vault: &VaultStore,
+    query: &str,
+    selected_tag: Option<&str>,
+    collapsed_folders: &HashSet<String>,
+) -> Result<SessionManagerSnapshot, String> {
+    let vault_status = vault
+        .status()
+        .map_err(|err| format!("Failed to inspect vault status: {err}"))?;
+    let all_sessions = vault
+        .list_sessions()
+        .map_err(|err| format!("Failed to load sessions: {err}"))?;
+    let available_tags = collect_all_tags(&all_sessions);
+    let next_selected_tag = selected_tag.and_then(|sel| {
+        available_tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case(sel))
+            .then(|| sel.to_owned())
+    });
+    let rows = build_session_rows(
+        vault,
+        query,
+        next_selected_tag.as_deref(),
+        collapsed_folders,
+    )
+    .map_err(|err| format!("Failed to build session tree: {err}"))?;
+
+    Ok(SessionManagerSnapshot {
+        vault_status,
+        all_sessions,
+        available_tags,
+        next_selected_tag,
+        rows,
+    })
+}
+
+/// Vault Argon2id key-derivation / unlock operation executed off the GPUI main thread.
+pub enum VaultKdfOp {
+    Initialize(SecretString),
+    Unlock(SecretString),
+    ChangeMasterPassword {
+        current: SecretString,
+        new_password: SecretString,
+    },
+}
+
+/// Execute Argon2id KDF and encrypted vault state transitions on Tokio's blocking pool.
+pub async fn run_vault_kdf_blocking(store: Arc<VaultStore>, op: VaultKdfOp) -> VaultResult<()> {
+    tokio_handle()
+        .spawn_blocking(move || {
+            let res = match &op {
+                VaultKdfOp::Initialize(secret) => store.initialize(secret),
+                VaultKdfOp::Unlock(secret) => store.unlock(secret),
+                VaultKdfOp::ChangeMasterPassword {
+                    current,
+                    new_password,
+                } => store.change_master_password(current, new_password),
+            };
+            drop(op);
+            res
+        })
+        .await
+        .map_err(|err| core_types::VaultError::Storage(format!("vault worker panicked: {err}")))?
+}
+
+/// Summary returned by [`run_batch_import_blocking`].
+#[derive(Debug, Clone, Default)]
+pub struct BatchImportSummary {
+    pub imported: usize,
+    pub skipped: usize,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Import PuTTY `.reg` or Xshell `.xsh`/directory exports off the GPUI main thread.
+pub async fn run_batch_import_blocking(
+    store: Arc<VaultStore>,
+    paths: Vec<PathBuf>,
+    allow_directories: bool,
+) -> BatchImportSummary {
+    tokio_handle()
+        .spawn_blocking(move || {
+            let mut summary = BatchImportSummary::default();
+            for path in &paths {
+                let res = if !allow_directories {
+                    store.import_putty_reg_file(path, Some("PuTTY"))
+                } else if path.is_dir() {
+                    store.import_xshell_dir(path, Some("Xshell"))
+                } else {
+                    store.import_xshell_file(path, Some("Xshell"))
+                };
+
+                match res {
+                    Ok(report) => {
+                        summary.imported += report.imported_sessions.len();
+                        summary.skipped += report.skipped_patterns.len();
+                        summary.warnings.extend(report.warnings);
+                    }
+                    Err(err) => summary.errors.push(format!("{}: {err}", path.display())),
+                }
+            }
+            summary
+        })
+        .await
+        .unwrap_or_else(|err| BatchImportSummary {
+            errors: vec![format!("import worker panicked: {err}")],
+            ..Default::default()
+        })
+}
+
+/// Import OpenSSH config file entries off the GPUI main thread.
+pub async fn run_openssh_import_blocking(
+    store: Arc<VaultStore>,
+    config_path: PathBuf,
+) -> VaultResult<ImportReport> {
+    tokio_handle()
+        .spawn_blocking(move || store.import_openssh_config_file(&config_path, Some("OpenSSH")))
+        .await
+        .map_err(|err| core_types::VaultError::Storage(format!("import worker panicked: {err}")))?
+}
+
 /// Build tree rows for either unfiltered hierarchical browsing or filtered search results.
 pub fn build_session_rows(
     vault: &VaultStore,
@@ -223,6 +433,7 @@ impl AuthKind {
 enum VaultDrawerMode {
     Initialize,
     Unlock,
+    ChangePassword,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,8 +462,11 @@ enum FolderEditorMode {
 
 struct VaultDrawerState {
     mode: VaultDrawerMode,
+    current_password: Entity<InputState>,
     password: Entity<InputState>,
     confirm_password: Entity<InputState>,
+    busy: bool,
+    generation: u64,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -286,6 +500,8 @@ pub struct SessionManagerPanel {
     focus_handle: FocusHandle,
     vault: Result<Arc<VaultStore>, String>,
     workspace: Option<WeakEntity<WorkspaceView>>,
+    idle_lock: Option<Arc<VaultIdleLockMonitor>>,
+    last_lock_gen: u64,
     vault_status: VaultStatus,
     search_input: Entity<InputState>,
     selected_tag: Option<String>,
@@ -294,29 +510,59 @@ pub struct SessionManagerPanel {
     all_sessions: Vec<SessionProfile>,
     available_tags: Vec<String>,
     vault_drawer: Option<VaultDrawerState>,
+    vault_drawer_seq: u64,
+    importing: bool,
+    refresh_seq: u64,
     session_editor: Option<SessionEditorState>,
     folder_editor: Option<FolderEditorState>,
     notice: Option<NoticeBanner>,
     _subscriptions: Vec<Subscription>,
+    _idle_poll_task: Task<()>,
 }
 
 impl SessionManagerPanel {
     /// Construct the live Session Manager wired to the workspace's shared [`VaultStore`].
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (vault, workspace) = match cx.try_global::<WorkspaceVaultHandle>() {
-            Some(handle) => (handle.store.clone(), Some(handle.workspace.clone())),
+        let (vault, workspace, idle_lock) = match cx.try_global::<WorkspaceVaultHandle>() {
+            Some(handle) => (
+                handle.store.clone(),
+                Some(handle.workspace.clone()),
+                Some(Arc::clone(&handle.idle_lock)),
+            ),
             None => (
                 Err("Session vault handle unavailable in workspace".to_owned()),
                 None,
+                None,
             ),
         };
+        let last_lock_gen = idle_lock.as_ref().map_or(0, |m| m.lock_generation());
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search name, host, tag..."));
         let search_sub = cx.subscribe(&search_input, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
-                this.refresh_data(cx);
+                this.record_vault_activity();
+                this.refresh_data_async(cx);
                 cx.notify();
+            }
+        });
+
+        let idle_poll_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = cx.update(|window, cx| {
+                    let Some(panel) = this.upgrade() else {
+                        return false;
+                    };
+                    panel.update(cx, |panel, cx| {
+                        panel.sync_idle_auto_lock(window, cx);
+                    });
+                    true
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => break,
+                }
             }
         });
 
@@ -324,6 +570,8 @@ impl SessionManagerPanel {
             focus_handle: cx.focus_handle(),
             vault,
             workspace,
+            idle_lock,
+            last_lock_gen,
             vault_status: VaultStatus::Uninitialized,
             search_input,
             selected_tag: None,
@@ -332,63 +580,92 @@ impl SessionManagerPanel {
             all_sessions: Vec::new(),
             available_tags: Vec::new(),
             vault_drawer: None,
+            vault_drawer_seq: 0,
+            importing: false,
+            refresh_seq: 0,
             session_editor: None,
             folder_editor: None,
             notice: None,
             _subscriptions: vec![search_sub],
+            _idle_poll_task: idle_poll_task,
         };
-        panel.refresh_data(cx);
+        panel.refresh_data_async(cx);
         panel
+    }
+
+    fn record_vault_activity(&self) {
+        if let Some(monitor) = &self.idle_lock {
+            monitor.record_activity();
+        }
+    }
+
+    fn sync_idle_auto_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(monitor) = &self.idle_lock else {
+            return;
+        };
+        let next_gen = monitor.lock_generation();
+        if next_gen == self.last_lock_gen {
+            return;
+        }
+        self.last_lock_gen = next_gen;
+        if let Some(editor) = self.session_editor.as_ref() {
+            editor
+                .secret
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.close_vault_drawer(window, cx);
+        self.refresh_data_async(cx);
+        self.set_info_notice("Vault auto-locked after inactivity.");
+        cx.notify();
     }
 
     fn vault_store(&self) -> Result<&Arc<VaultStore>, String> {
         self.vault.as_ref().map_err(Clone::clone)
     }
 
-    fn refresh_data(&mut self, cx: &App) {
-        let query = self.search_input.read(cx).value().to_string();
+    fn apply_snapshot(&mut self, snapshot: SessionManagerSnapshot) {
+        self.vault_status = snapshot.vault_status;
+        self.all_sessions = snapshot.all_sessions;
+        self.available_tags = snapshot.available_tags;
+        self.selected_tag = snapshot.next_selected_tag;
+        self.rows = snapshot.rows;
+    }
+
+    fn refresh_data_async(&mut self, cx: &mut Context<Self>) {
         let Ok(store) = self.vault_store().map(Arc::clone) else {
             return;
         };
+        let query = self.search_input.read(cx).value().to_string();
+        let selected_tag = self.selected_tag.clone();
+        let collapsed = self.collapsed_folders.clone();
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let seq = self.refresh_seq;
 
-        match store.status() {
-            Ok(status) => self.vault_status = status,
-            Err(err) => {
-                self.set_error_notice(format!("Failed to inspect vault status: {err}"));
-                return;
-            }
-        }
+        cx.spawn(async move |this, cx| {
+            let result = tokio_handle()
+                .spawn_blocking(move || {
+                    load_session_manager_snapshot(
+                        &store,
+                        &query,
+                        selected_tag.as_deref(),
+                        &collapsed,
+                    )
+                })
+                .await
+                .unwrap_or_else(|err| Err(format!("Vault snapshot worker panicked: {err}")));
 
-        match store.list_sessions() {
-            Ok(sessions) => {
-                self.available_tags = collect_all_tags(&sessions);
-                if let Some(selected) = &self.selected_tag
-                    && !self
-                        .available_tags
-                        .iter()
-                        .any(|tag| tag.eq_ignore_ascii_case(selected))
-                {
-                    self.selected_tag = None;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.refresh_seq != seq {
+                    return;
                 }
-                self.all_sessions = sessions;
-            }
-            Err(err) => {
-                self.set_error_notice(format!("Failed to load sessions: {err}"));
-                return;
-            }
-        }
-
-        match build_session_rows(
-            &store,
-            &query,
-            self.selected_tag.as_deref(),
-            &self.collapsed_folders,
-        ) {
-            Ok(rows) => self.rows = rows,
-            Err(err) => {
-                self.set_error_notice(format!("Failed to build session tree: {err}"));
-            }
-        }
+                match result {
+                    Ok(snapshot) => panel.apply_snapshot(snapshot),
+                    Err(err) => panel.set_error_notice(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_info_notice(&mut self, text: impl Into<String>) {
@@ -408,19 +685,45 @@ impl SessionManagerPanel {
     fn open_vault_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = match self.vault_status {
             VaultStatus::Uninitialized => VaultDrawerMode::Initialize,
-            VaultStatus::Locked | VaultStatus::Unlocked => VaultDrawerMode::Unlock,
+            VaultStatus::Locked => VaultDrawerMode::Unlock,
+            VaultStatus::Unlocked => VaultDrawerMode::ChangePassword,
         };
-        let password = cx.new(|cx| {
+        self.open_vault_drawer_with_mode(mode, window, cx);
+    }
+
+    fn open_vault_drawer_with_mode(
+        &mut self,
+        mode: VaultDrawerMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Master password")
+                .placeholder("Current master password")
                 .masked(true)
+        });
+        let password = cx.new(|cx| {
+            let ph = if mode == VaultDrawerMode::ChangePassword {
+                "New master password"
+            } else {
+                "Master password"
+            };
+            InputState::new(window, cx).placeholder(ph).masked(true)
         });
         let confirm_password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Confirm master password")
-                .masked(true)
+            let ph = if mode == VaultDrawerMode::ChangePassword {
+                "Confirm new master password"
+            } else {
+                "Confirm master password"
+            };
+            InputState::new(window, cx).placeholder(ph).masked(true)
         });
 
+        let cur_sub = cx.subscribe_in(&current_password, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_vault_drawer(window, cx);
+            }
+        });
         let pw_sub = cx.subscribe_in(&password, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_vault_drawer(window, cx);
@@ -433,13 +736,21 @@ impl SessionManagerPanel {
                 }
             });
 
-        let focus_target = password.read(cx).focus_handle(cx);
+        let focus_target = if mode == VaultDrawerMode::ChangePassword {
+            current_password.read(cx).focus_handle(cx)
+        } else {
+            password.read(cx).focus_handle(cx)
+        };
+        self.vault_drawer_seq = self.vault_drawer_seq.wrapping_add(1);
         self.vault_drawer = Some(VaultDrawerState {
             mode,
+            current_password,
             password,
             confirm_password,
+            busy: false,
+            generation: self.vault_drawer_seq,
             error: None,
-            _subscriptions: vec![pw_sub, confirm_sub],
+            _subscriptions: vec![cur_sub, pw_sub, confirm_sub],
         });
         window.focus(&focus_target, cx);
         cx.notify();
@@ -447,6 +758,9 @@ impl SessionManagerPanel {
 
     fn close_vault_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drawer) = self.vault_drawer.take() {
+            drawer
+                .current_password
+                .update(cx, |s, cx| s.set_value("", window, cx));
             drawer
                 .password
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -461,9 +775,22 @@ impl SessionManagerPanel {
         let Some(drawer) = self.vault_drawer.as_ref() else {
             return;
         };
+        if drawer.busy {
+            return;
+        }
         let mode = drawer.mode;
+        let drawer_gen = drawer.generation;
+        let current_raw = drawer.current_password.read(cx).value().to_string();
         let pw_raw = drawer.password.read(cx).value().to_string();
         let confirm_raw = drawer.confirm_password.read(cx).value().to_string();
+
+        if mode == VaultDrawerMode::ChangePassword && current_raw.is_empty() {
+            if let Some(drawer) = self.vault_drawer.as_mut() {
+                drawer.error = Some("Current master password cannot be empty".to_owned());
+            }
+            cx.notify();
+            return;
+        }
 
         if pw_raw.is_empty() {
             if let Some(drawer) = self.vault_drawer.as_mut() {
@@ -473,7 +800,11 @@ impl SessionManagerPanel {
             return;
         }
 
-        if mode == VaultDrawerMode::Initialize && pw_raw != confirm_raw {
+        if matches!(
+            mode,
+            VaultDrawerMode::Initialize | VaultDrawerMode::ChangePassword
+        ) && pw_raw != confirm_raw
+        {
             if let Some(drawer) = self.vault_drawer.as_mut() {
                 drawer.error = Some("Master passwords do not match".to_owned());
             }
@@ -481,49 +812,80 @@ impl SessionManagerPanel {
             return;
         }
 
-        let secret = SecretString::new(pw_raw);
-        let result = {
-            let store = match self.vault_store() {
-                Ok(store) => Arc::clone(store),
-                Err(err) => {
-                    if let Some(drawer) = self.vault_drawer.as_mut() {
-                        drawer.error = Some(err);
-                    }
-                    cx.notify();
-                    return;
-                }
-            };
-            match mode {
-                VaultDrawerMode::Initialize => store.initialize(&secret),
-                VaultDrawerMode::Unlock => store.unlock(&secret),
-            }
-        };
-        drop(secret);
-
-        match result {
-            Ok(()) => {
-                self.close_vault_drawer(window, cx);
-                self.refresh_data(cx);
-                let action_msg = match mode {
-                    VaultDrawerMode::Initialize => "Vault initialized and unlocked.",
-                    VaultDrawerMode::Unlock => "Vault unlocked.",
-                };
-                self.set_info_notice(action_msg);
-                cx.notify();
-            }
+        let store = match self.vault_store() {
+            Ok(store) => Arc::clone(store),
             Err(err) => {
                 if let Some(drawer) = self.vault_drawer.as_mut() {
-                    drawer
-                        .password
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    drawer
-                        .confirm_password
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    drawer.error = Some(err.to_string());
+                    drawer.error = Some(err);
                 }
                 cx.notify();
+                return;
             }
+        };
+
+        let op = match mode {
+            VaultDrawerMode::Initialize => VaultKdfOp::Initialize(SecretString::new(pw_raw)),
+            VaultDrawerMode::Unlock => VaultKdfOp::Unlock(SecretString::new(pw_raw)),
+            VaultDrawerMode::ChangePassword => VaultKdfOp::ChangeMasterPassword {
+                current: SecretString::new(current_raw),
+                new_password: SecretString::new(pw_raw),
+            },
+        };
+
+        // Clear all password input buffers immediately before awaiting background Argon2id.
+        if let Some(drawer) = self.vault_drawer.as_mut() {
+            drawer
+                .current_password
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            drawer
+                .password
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            drawer
+                .confirm_password
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            drawer.busy = true;
+            drawer.error = None;
         }
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = run_vault_kdf_blocking(store, op).await;
+            let _ = this.update_in(cx, |panel, window, cx| {
+                let stale = panel
+                    .vault_drawer
+                    .as_ref()
+                    .is_none_or(|d| d.generation != drawer_gen);
+                if stale {
+                    if result.is_ok() {
+                        panel.refresh_data_async(cx);
+                    }
+                    return;
+                }
+
+                match result {
+                    Ok(()) => {
+                        panel.record_vault_activity();
+                        panel.close_vault_drawer(window, cx);
+                        panel.refresh_data_async(cx);
+                        let action_msg = match mode {
+                            VaultDrawerMode::Initialize => "Vault initialized and unlocked.",
+                            VaultDrawerMode::Unlock => "Vault unlocked.",
+                            VaultDrawerMode::ChangePassword => "Master password updated.",
+                        };
+                        panel.set_info_notice(action_msg);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if let Some(drawer) = panel.vault_drawer.as_mut() {
+                            drawer.busy = false;
+                            drawer.error = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Focus the live session tree search box from workspace shortcuts or Command Palette.
@@ -548,7 +910,7 @@ impl SessionManagerPanel {
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.close_vault_drawer(window, cx);
-        self.refresh_data(cx);
+        self.refresh_data_async(cx);
         self.set_info_notice("Vault locked and encryption key wiped.");
         cx.notify();
     }
@@ -815,7 +1177,8 @@ impl SessionManagerPanel {
         }
 
         self.close_session_editor(window, cx);
-        self.refresh_data(cx);
+        self.record_vault_activity();
+        self.refresh_data_async(cx);
         if let Some(warning) = secret_warning {
             self.set_error_notice(warning);
         } else {
@@ -918,7 +1281,7 @@ impl SessionManagerPanel {
         match res {
             Ok(msg) => {
                 self.folder_editor = None;
-                self.refresh_data(cx);
+                self.refresh_data_async(cx);
                 self.set_info_notice(msg);
             }
             Err(err) => {
@@ -935,7 +1298,7 @@ impl SessionManagerPanel {
         match store.delete_folder(path, true) {
             Ok(removed_count) => {
                 self.collapsed_folders.remove(path);
-                self.refresh_data(cx);
+                self.refresh_data_async(cx);
                 self.set_info_notice(format!(
                     "Deleted folder '{path}' ({removed_count} sessions removed)."
                 ));
@@ -953,7 +1316,7 @@ impl SessionManagerPanel {
         };
         match store.clone_session(id, None) {
             Ok(cloned) => {
-                self.refresh_data(cx);
+                self.refresh_data_async(cx);
                 self.set_info_notice(format!("Cloned session '{}'.", cloned.name));
             }
             Err(err) => self.set_error_notice(format!("Failed to clone session: {err}")),
@@ -973,7 +1336,7 @@ impl SessionManagerPanel {
         if self.vault_status == VaultStatus::Unlocked {
             let _ = store.delete_secret(profile.id);
         }
-        self.refresh_data(cx);
+        self.refresh_data_async(cx);
         self.set_info_notice(format!("Deleted session '{}'.", profile.name));
         cx.notify();
     }
@@ -1038,54 +1401,57 @@ impl SessionManagerPanel {
         allow_directories: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.importing {
+            self.set_info_notice("Import already in progress...");
+            cx.notify();
+            return;
+        }
         let Ok(store) = self.vault_store().map(Arc::clone) else {
             return;
         };
 
-        let mut total_imported = 0usize;
-        let mut total_skipped = 0usize;
-        let mut warnings = Vec::new();
-        let mut errors = Vec::new();
-
-        for path in paths {
-            let res = if !allow_directories {
-                store.import_putty_reg_file(path, Some("PuTTY"))
-            } else if path.is_dir() {
-                store.import_xshell_dir(path, Some("Xshell"))
-            } else {
-                store.import_xshell_file(path, Some("Xshell"))
-            };
-
-            match res {
-                Ok(report) => {
-                    total_imported += report.imported_sessions.len();
-                    total_skipped += report.skipped_patterns.len();
-                    warnings.extend(report.warnings);
-                }
-                Err(err) => errors.push(format!("{}: {err}", path.display())),
-            }
-        }
-
-        self.refresh_data(cx);
-
-        if total_imported == 0 && !errors.is_empty() {
-            self.set_error_notice(format!("{source_label} import failed: {}", errors[0]));
-        } else {
-            let mut summary = format!("Imported {total_imported} {source_label} session(s)");
-            if total_skipped > 0 {
-                summary.push_str(&format!(", skipped {total_skipped} template(s)"));
-            }
-            if let Some(first_warn) = warnings.first() {
-                summary.push_str(&format!(" ({first_warn})"));
-            } else if let Some(first_err) = errors.first() {
-                summary.push_str(&format!(" (error: {first_err})"));
-            }
-            self.set_info_notice(summary);
-        }
+        self.importing = true;
+        self.set_info_notice(format!("Importing {source_label} sessions..."));
         cx.notify();
+
+        let source_label = source_label.to_owned();
+        let owned_paths = paths.to_vec();
+        cx.spawn(async move |this, cx| {
+            let summary = run_batch_import_blocking(store, owned_paths, allow_directories).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.importing = false;
+                panel.refresh_data_async(cx);
+
+                if summary.imported == 0 && !summary.errors.is_empty() {
+                    panel.set_error_notice(format!(
+                        "{source_label} import failed: {}",
+                        summary.errors[0]
+                    ));
+                } else {
+                    let mut text =
+                        format!("Imported {} {source_label} session(s)", summary.imported);
+                    if summary.skipped > 0 {
+                        text.push_str(&format!(", skipped {} template(s)", summary.skipped));
+                    }
+                    if let Some(first_warn) = summary.warnings.first() {
+                        text.push_str(&format!(" ({first_warn})"));
+                    } else if let Some(first_err) = summary.errors.first() {
+                        text.push_str(&format!(" (error: {first_err})"));
+                    }
+                    panel.set_info_notice(text);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn import_openssh_config(&mut self, cx: &mut Context<Self>) {
+        if self.importing {
+            self.set_info_notice("Import already in progress...");
+            cx.notify();
+            return;
+        }
         let Some(config_path) = default_openssh_config_path() else {
             self.set_error_notice("Could not locate HOME directory for ~/.ssh/config.");
             cx.notify();
@@ -1094,23 +1460,35 @@ impl SessionManagerPanel {
         let Ok(store) = self.vault_store().map(Arc::clone) else {
             return;
         };
-        match store.import_openssh_config_file(&config_path, Some("OpenSSH")) {
-            Ok(report) => {
-                self.refresh_data(cx);
-                self.set_info_notice(format_import_report_banner(
-                    "OpenSSH",
-                    &report,
-                    &config_path,
-                ));
-            }
-            Err(err) => {
-                self.set_error_notice(format!(
-                    "OpenSSH import failed ({}): {err}",
-                    config_path.display()
-                ));
-            }
-        }
+
+        self.importing = true;
+        self.set_info_notice("Importing OpenSSH sessions...");
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = run_openssh_import_blocking(store, config_path.clone()).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.importing = false;
+                match res {
+                    Ok(report) => {
+                        panel.refresh_data_async(cx);
+                        panel.set_info_notice(format_import_report_banner(
+                            "OpenSSH",
+                            &report,
+                            &config_path,
+                        ));
+                    }
+                    Err(err) => {
+                        panel.set_error_notice(format!(
+                            "OpenSSH import failed ({}): {err}",
+                            config_path.display()
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn launch_session(
@@ -1148,7 +1526,7 @@ impl SessionManagerPanel {
         if !self.collapsed_folders.remove(path) {
             self.collapsed_folders.insert(path.to_owned());
         }
-        self.refresh_data(cx);
+        self.refresh_data_async(cx);
         cx.notify();
     }
 
@@ -1157,7 +1535,7 @@ impl SessionManagerPanel {
             (Some(curr), Some(next)) if curr.eq_ignore_ascii_case(&next) => None,
             (_, next) => next,
         };
-        self.refresh_data(cx);
+        self.refresh_data_async(cx);
         cx.notify();
     }
 
@@ -1185,17 +1563,39 @@ impl SessionManagerPanel {
                     .gap(px(4.0))
                     .child(div().text_xs().text_color(status_color).child(status_label))
                     .child(
-                        Button::new("sessions-vault-toggle")
-                            .xsmall()
-                            .secondary()
-                            .label(vault_btn_label)
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                if this.vault_status == VaultStatus::Unlocked {
-                                    this.lock_vault(window, cx);
-                                } else {
-                                    this.open_vault_drawer(window, cx);
-                                }
-                            })),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(self.vault_status == VaultStatus::Unlocked, |row| {
+                                row.child(
+                                    Button::new("sessions-vault-change-pw")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Key")
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.open_vault_drawer_with_mode(
+                                                VaultDrawerMode::ChangePassword,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("sessions-vault-toggle")
+                                    .xsmall()
+                                    .secondary()
+                                    .label(vault_btn_label)
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        if this.vault_status == VaultStatus::Unlocked {
+                                            this.lock_vault(window, cx);
+                                        } else {
+                                            this.open_vault_drawer(window, cx);
+                                        }
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -1345,6 +1745,7 @@ impl SessionManagerPanel {
         let (title, action_label) = match drawer.mode {
             VaultDrawerMode::Initialize => ("Create Master Password", "Initialize Vault"),
             VaultDrawerMode::Unlock => ("Unlock Encrypted Vault", "Unlock"),
+            VaultDrawerMode::ChangePassword => ("Change Master Password", "Update Key"),
         };
 
         let mut box_div = div()
@@ -1356,17 +1757,36 @@ impl SessionManagerPanel {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary)
-            .child(div().text_xs().text_color(theme.foreground).child(title))
-            .child(Input::new(&drawer.password).xsmall().mask_toggle());
+            .child(div().text_xs().text_color(theme.foreground).child(title));
 
-        if drawer.mode == VaultDrawerMode::Initialize {
+        if drawer.mode == VaultDrawerMode::ChangePassword {
+            box_div = box_div.child(Input::new(&drawer.current_password).xsmall().mask_toggle());
+        }
+
+        box_div = box_div.child(Input::new(&drawer.password).xsmall().mask_toggle());
+
+        if matches!(
+            drawer.mode,
+            VaultDrawerMode::Initialize | VaultDrawerMode::ChangePassword
+        ) {
             box_div = box_div.child(Input::new(&drawer.confirm_password).xsmall().mask_toggle());
+        }
+
+        if drawer.busy {
+            box_div = box_div.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Deriving master key (Argon2id)..."),
+            );
         }
 
         if let Some(err) = &drawer.error {
             box_div = box_div.child(div().text_xs().text_color(theme.danger).child(err.clone()));
         }
 
+        let busy = drawer.busy;
+        let submit_label = if busy { "Working..." } else { action_label };
         box_div = box_div.child(
             div()
                 .flex()
@@ -1377,7 +1797,8 @@ impl SessionManagerPanel {
                     Button::new("vault-drawer-submit")
                         .xsmall()
                         .primary()
-                        .label(action_label)
+                        .disabled(busy)
+                        .label(submit_label)
                         .on_click(cx.listener(|this, _ev, window, cx| {
                             this.submit_vault_drawer(window, cx);
                         })),
@@ -2176,5 +2597,97 @@ mod tests {
             parse_tags_csv(" prod, web , PROD , , db "),
             vec!["prod", "web", "db"]
         );
+    }
+
+    #[tokio::test]
+    async fn vault_kdf_snapshot_and_openssh_import_run_off_main_thread() {
+        let dir = tempdir().expect("tempdir");
+        let store = Arc::new(
+            VaultStore::open_with_kdf(dir.path().join("vault.redb"), KdfParams::for_testing())
+                .expect("open"),
+        );
+
+        run_vault_kdf_blocking(
+            Arc::clone(&store),
+            VaultKdfOp::Initialize(SecretString::new("alpha-pass")),
+        )
+        .await
+        .expect("async initialize");
+        assert_eq!(store.status().expect("status"), VaultStatus::Unlocked);
+
+        store.lock();
+        assert_eq!(store.status().expect("status"), VaultStatus::Locked);
+
+        run_vault_kdf_blocking(
+            Arc::clone(&store),
+            VaultKdfOp::Unlock(SecretString::new("alpha-pass")),
+        )
+        .await
+        .expect("async unlock");
+
+        run_vault_kdf_blocking(
+            Arc::clone(&store),
+            VaultKdfOp::ChangeMasterPassword {
+                current: SecretString::new("alpha-pass"),
+                new_password: SecretString::new("beta-pass"),
+            },
+        )
+        .await
+        .expect("async change master password");
+        store.lock();
+        run_vault_kdf_blocking(
+            Arc::clone(&store),
+            VaultKdfOp::Unlock(SecretString::new("beta-pass")),
+        )
+        .await
+        .expect("unlock with rotated password");
+
+        let ssh_cfg = dir.path().join("ssh_config");
+        std::fs::write(
+            &ssh_cfg,
+            "Host app-prod\n  HostName 10.20.30.40\n  User deploy\n",
+        )
+        .expect("write ssh config");
+        let report = run_openssh_import_blocking(Arc::clone(&store), ssh_cfg)
+            .await
+            .expect("async openssh import");
+        assert_eq!(report.imported_sessions.len(), 1);
+
+        let snap = load_session_manager_snapshot(&store, "", None, &HashSet::new())
+            .expect("load snapshot");
+        assert_eq!(snap.vault_status, VaultStatus::Unlocked);
+        assert_eq!(snap.all_sessions.len(), 1);
+    }
+
+    #[test]
+    fn vault_idle_lock_monitor_enforces_timeout_activity_reset_and_disable() {
+        let dir = tempdir().expect("tempdir");
+        let store =
+            VaultStore::open_with_kdf(dir.path().join("vault.redb"), KdfParams::for_testing())
+                .expect("open");
+        store
+            .initialize(&SecretString::new("idle-pass"))
+            .expect("init");
+        assert_eq!(store.status().expect("status"), VaultStatus::Unlocked);
+
+        // Zero timeout disables auto-lock.
+        let disabled = VaultIdleLockMonitor::with_clock(0, 100);
+        assert!(!disabled.check_and_lock_at(&store, 10_000));
+        assert_eq!(store.status().expect("status"), VaultStatus::Unlocked);
+
+        // Timeout 900s: no lock before elapsed, activity resets window, lock triggers once expired.
+        let monitor = VaultIdleLockMonitor::with_clock(900, 1000);
+        assert!(!monitor.check_and_lock_at(&store, 1899));
+        assert_eq!(store.status().expect("status"), VaultStatus::Unlocked);
+
+        monitor.record_activity_at(1500);
+        assert!(!monitor.check_and_lock_at(&store, 2000));
+        assert_eq!(store.status().expect("status"), VaultStatus::Unlocked);
+
+        assert!(monitor.check_and_lock_at(&store, 2400));
+        assert_eq!(store.status().expect("status"), VaultStatus::Locked);
+        assert_eq!(monitor.lock_generation(), 1);
+        // Subsequent checks remain no-ops while already locked.
+        assert!(!monitor.check_and_lock_at(&store, 5000));
     }
 }

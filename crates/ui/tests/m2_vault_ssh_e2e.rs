@@ -412,7 +412,7 @@ Host prod-app
             .expect("hop profile exists");
         let hop_secret = vault.get_secret(*hop_id).expect("decrypt hop secret");
         let hop_cfg = JumpHopConfig::from_profile(&hop_profile, hop_secret, None)
-            .with_host_key_policy(HostKeyPolicy::AcceptNew);
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll);
         jump_hops.push(hop_cfg);
     }
 
@@ -421,7 +421,7 @@ Host prod-app
         .expect("decrypt key passphrase");
     let target_cfg = SshConfig::from_profile(&loaded_target, None, key_passphrase)
         .with_size(TerminalSize::new(100, 30))
-        .with_host_key_policy(HostKeyPolicy::AcceptNew);
+        .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll);
 
     let disconnect_order = Arc::new(StdMutex::new(Vec::new()));
     let target_node = Arc::new(MockNodeConfig {

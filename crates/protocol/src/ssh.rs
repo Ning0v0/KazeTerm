@@ -9,8 +9,8 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use core_types::{
@@ -31,6 +31,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::forward::{PortForwardManager, RemoteForwardRegistry};
 use crate::jump::JumpChainGuard;
+use crate::known_hosts::KnownHostsStore;
 use crate::local_pty::SessionEventReceiver;
 use crate::sftp::RusshSftpClient;
 
@@ -57,9 +58,11 @@ pub trait HostKeyVerifier: Send + Sync {
 /// Strategy used to validate the remote SSH host key during handshake.
 #[derive(Clone, Default)]
 pub enum HostKeyPolicy {
-    /// Trust on first use in standalone sessions when no external verifier is configured.
+    /// Trust on first use (TOFU) backed by KazeTerm's persistent default `known_hosts` store.
     #[default]
     AcceptNew,
+    /// Trust on first use (TOFU) backed by an explicit [`KnownHostsStore`] instance.
+    AcceptNewWithStore { store: Arc<KnownHostsStore> },
     /// Delegate verification to a caller-supplied [`HostKeyVerifier`].
     Strict { verifier: Arc<dyn HostKeyVerifier> },
     /// Bypass verification unconditionally (intended for automated tests or explicit override).
@@ -70,6 +73,9 @@ impl fmt::Debug for HostKeyPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AcceptNew => f.write_str("HostKeyPolicy::AcceptNew"),
+            Self::AcceptNewWithStore { .. } => {
+                f.write_str("HostKeyPolicy::AcceptNewWithStore { store: .. }")
+            }
             Self::Strict { .. } => f.write_str("HostKeyPolicy::Strict { verifier: .. }"),
             Self::InsecureAcceptAll => f.write_str("HostKeyPolicy::InsecureAcceptAll"),
         }
@@ -110,6 +116,12 @@ impl ReconnectPolicy {
         }
     }
 
+    /// Sensible default exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s`, capped at `30s`, 5 attempts)
+    /// for interactive UI-launched SSH sessions.
+    pub fn default_exponential() -> Self {
+        Self::exponential(5, Duration::from_secs(1), Duration::from_secs(30))
+    }
+
     /// Compute the delay before 1-based attempt `attempt` (`initial_backoff * 2^(attempt-1)`),
     /// clamped to `max_backoff`.
     pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
@@ -126,6 +138,32 @@ impl Default for ReconnectPolicy {
         Self::disabled()
     }
 }
+
+/// Single challenge prompt presented during SSH `keyboard-interactive` authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardInteractivePrompt {
+    pub prompt: String,
+    pub echo: bool,
+}
+
+/// Interactive challenge payload sent by an SSH server (e.g. 2FA / OTP / PAM prompts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardInteractiveRequest {
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<KeyboardInteractivePrompt>,
+}
+
+/// Async callback supplying one [`SecretString`] response per [`KeyboardInteractivePrompt`].
+pub type KeyboardInteractiveResponder = Arc<
+    dyn Fn(
+            KeyboardInteractiveRequest,
+        ) -> Pin<Box<dyn Future<Output = TransportResult<Vec<SecretString>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+const MAX_KBD_INTERACTIVE_ROUNDS: usize = 16;
 
 /// Authentication credentials for an SSH connection.
 ///
@@ -146,6 +184,11 @@ pub enum SshAuthCredentials {
     PrivateKeyPem {
         private_key_pem: SecretString,
         passphrase: Option<SecretString>,
+    },
+    /// Interactive challenge-response authentication (`keyboard-interactive`, e.g. 2FA/OTP).
+    KeyboardInteractive {
+        #[zeroize(skip)]
+        responder: KeyboardInteractiveResponder,
     },
     /// Authenticate via the local OS SSH agent (`SSH_AUTH_SOCK` on Unix, OpenSSH pipe / Pageant on Windows).
     Agent,
@@ -169,7 +212,12 @@ impl SshAuthCredentials {
             },
             core_types::AuthMethod::Agent => Self::Agent,
             core_types::AuthMethod::KeyboardInteractive => match secret {
-                Some(password) => Self::Password(password),
+                Some(password) => Self::KeyboardInteractive {
+                    responder: Arc::new(move |req| {
+                        let answer = password.clone();
+                        Box::pin(async move { Ok(vec![answer; req.prompts.len()]) })
+                    }),
+                },
                 None => Self::Agent,
             },
         }
@@ -191,6 +239,9 @@ impl fmt::Debug for SshAuthCredentials {
                 .field("private_key_pem", &"[REDACTED]")
                 .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
+            Self::KeyboardInteractive { .. } => {
+                f.write_str("SshAuthCredentials::KeyboardInteractive { responder: .. }")
+            }
             Self::Agent => f.write_str("SshAuthCredentials::Agent"),
         }
     }
@@ -313,16 +364,22 @@ pub(crate) struct KazeSshClientHandler {
     host: String,
     port: u16,
     host_key_policy: HostKeyPolicy,
+    host_key_error: Arc<StdMutex<Option<String>>>,
     forward_agent: bool,
     remote_forwards: Arc<RemoteForwardRegistry>,
 }
 
 impl KazeSshClientHandler {
-    fn new(config: &SshConfig, remote_forwards: Arc<RemoteForwardRegistry>) -> Self {
+    fn new(
+        config: &SshConfig,
+        remote_forwards: Arc<RemoteForwardRegistry>,
+        host_key_error: Arc<StdMutex<Option<String>>>,
+    ) -> Self {
         Self {
             host: config.host.clone(),
             port: config.port,
             host_key_policy: config.host_key_policy.clone(),
+            host_key_error,
             forward_agent: config.forward_agent,
             remote_forwards,
         }
@@ -346,18 +403,39 @@ impl client::Handler for KazeSshClientHandler {
         };
 
         match &self.host_key_policy {
-            HostKeyPolicy::AcceptNew | HostKeyPolicy::InsecureAcceptAll => {
-                let _ = &info;
-                Ok(true)
+            HostKeyPolicy::AcceptNew => {
+                let store = KnownHostsStore::global_default();
+                match store.verify_or_trust(&info) {
+                    Ok(()) => Ok(true),
+                    Err(msg) => {
+                        *self.host_key_error.lock().expect("host_key_error lock") = Some(msg);
+                        Ok(false)
+                    }
+                }
             }
+            HostKeyPolicy::AcceptNewWithStore { store } => match store.verify_or_trust(&info) {
+                Ok(()) => Ok(true),
+                Err(msg) => {
+                    *self.host_key_error.lock().expect("host_key_error lock") = Some(msg);
+                    Ok(false)
+                }
+            },
             HostKeyPolicy::Strict { verifier } => {
-                verifier.verify_host_key(&info).await.map_err(|err| {
+                let accepted = verifier.verify_host_key(&info).await.map_err(|err| {
                     russh::Error::IO(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         err.to_string(),
                     ))
-                })
+                })?;
+                if !accepted {
+                    *self.host_key_error.lock().expect("host_key_error lock") = Some(format!(
+                        "strict host key verification rejected key for {}:{} ({} {})",
+                        info.host, info.port, info.algorithm, info.sha256_fingerprint
+                    ));
+                }
+                Ok(accepted)
             }
+            HostKeyPolicy::InsecureAcceptAll => Ok(true),
         }
     }
 
@@ -570,6 +648,7 @@ impl SshTransport {
             config: config.clone(),
             stream_factory,
             remote_forwards: Arc::clone(&remote_forwards),
+            forward_manager: Arc::clone(&forward_manager),
             initial_read_half: opened.read_half,
             handle: Arc::clone(&handle),
             shell_writer: Arc::clone(&shell_writer),
@@ -638,6 +717,7 @@ struct SupervisorArgs {
     config: SshConfig,
     stream_factory: StreamFactory,
     remote_forwards: Arc<RemoteForwardRegistry>,
+    forward_manager: Arc<PortForwardManager>,
     initial_read_half: ChannelReadHalf,
     handle: Arc<RwLock<Option<Arc<Handle<KazeSshClientHandler>>>>>,
     shell_writer: Arc<Mutex<Option<ChannelWriteHalf<client::Msg>>>>,
@@ -748,6 +828,7 @@ async fn run_session_supervisor(args: SupervisorArgs) {
                 .await
             {
                 Ok(opened) => {
+                    let reconnected_handle = Arc::clone(&opened.handle);
                     {
                         let mut handle_guard = args.handle.write().await;
                         *handle_guard = Some(opened.handle);
@@ -756,6 +837,9 @@ async fn run_session_supervisor(args: SupervisorArgs) {
                         let mut writer_guard = args.shell_writer.lock().await;
                         *writer_guard = Some(opened.write_half);
                     }
+                    args.forward_manager
+                        .reregister_remote_forwards(&reconnected_handle)
+                        .await;
                     if args
                         .event_tx
                         .send(SessionEvent::StateChanged(ConnectionState::Connected))
@@ -892,10 +976,12 @@ pub(crate) async fn connect_raw_client(
 
         let stream = stream_factory(config.host.as_str(), config.port).await?;
 
-        let handler = KazeSshClientHandler::new(config, remote_forwards);
+        let host_key_error = Arc::new(StdMutex::new(None));
+        let handler =
+            KazeSshClientHandler::new(config, remote_forwards, Arc::clone(&host_key_error));
         let mut handle = client::connect_stream(client_config, stream, handler)
             .await
-            .map_err(map_russh_connect_error)?;
+            .map_err(|err| map_russh_connect_error(err, &host_key_error))?;
 
         authenticate_session(&mut handle, &config.username, &config.auth).await?;
         Ok(Arc::new(handle))
@@ -921,10 +1007,15 @@ async fn connect_and_open_shell(
 
         let stream = stream_factory(config.host.as_str(), config.port).await?;
 
-        let handler = KazeSshClientHandler::new(config, Arc::clone(remote_forwards));
+        let host_key_error = Arc::new(StdMutex::new(None));
+        let handler = KazeSshClientHandler::new(
+            config,
+            Arc::clone(remote_forwards),
+            Arc::clone(&host_key_error),
+        );
         let mut handle = client::connect_stream(client_config, stream, handler)
             .await
-            .map_err(map_russh_connect_error)?;
+            .map_err(|err| map_russh_connect_error(err, &host_key_error))?;
 
         authenticate_session(&mut handle, &config.username, &config.auth).await?;
 
@@ -970,10 +1061,18 @@ async fn connect_and_open_shell(
         .map_err(|_| TransportError::Timeout)?
 }
 
-fn map_russh_connect_error(err: russh::Error) -> TransportError {
+fn map_russh_connect_error(
+    err: russh::Error,
+    host_key_error: &StdMutex<Option<String>>,
+) -> TransportError {
     match err {
         russh::Error::UnknownKey => {
-            TransportError::Connection("remote SSH host key verification rejected".into())
+            let msg = host_key_error
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_else(|| "remote SSH host key verification rejected".to_owned());
+            TransportError::Connection(msg)
         }
         russh::Error::NotAuthenticated => {
             TransportError::Authentication("SSH session not authenticated".into())
@@ -1051,8 +1150,85 @@ async fn authenticate_session(
             })?;
             authenticate_with_private_key(handle, username, key).await
         }
+        SshAuthCredentials::KeyboardInteractive { responder } => {
+            authenticate_with_keyboard_interactive(handle, username, responder).await
+        }
         SshAuthCredentials::Agent => authenticate_with_agent(handle, username).await,
     }
+}
+
+async fn authenticate_with_keyboard_interactive(
+    handle: &mut Handle<KazeSshClientHandler>,
+    username: &str,
+    responder: &KeyboardInteractiveResponder,
+) -> TransportResult<()> {
+    let mut state = handle
+        .authenticate_keyboard_interactive_start(username, None)
+        .await
+        .map_err(|err| {
+            TransportError::Authentication(format!(
+                "SSH keyboard-interactive authentication failed to start: {err}"
+            ))
+        })?;
+
+    for _round in 0..MAX_KBD_INTERACTIVE_ROUNDS {
+        match state {
+            client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
+            client::KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                return Err(TransportError::Authentication(format!(
+                    "SSH keyboard-interactive authentication rejected for user `{username}` (partial_success={partial_success}, remaining={remaining_methods:?})"
+                )));
+            }
+            client::KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                let expected_len = prompts.len();
+                let req = KeyboardInteractiveRequest {
+                    name,
+                    instructions,
+                    prompts: prompts
+                        .into_iter()
+                        .map(|p| KeyboardInteractivePrompt {
+                            prompt: p.prompt,
+                            echo: p.echo,
+                        })
+                        .collect(),
+                };
+                let secrets = responder(req).await?;
+                if secrets.len() != expected_len {
+                    return Err(TransportError::Authentication(format!(
+                        "keyboard-interactive responder returned {} answer(s), expected {expected_len}",
+                        secrets.len()
+                    )));
+                }
+                let raw_answers: Vec<Zeroizing<String>> = secrets
+                    .iter()
+                    .map(|s| Zeroizing::new(s.expose_secret().to_owned()))
+                    .collect();
+                drop(secrets);
+                let plain: Vec<String> = raw_answers.iter().map(|s| (**s).clone()).collect();
+                drop(raw_answers);
+
+                state = handle
+                    .authenticate_keyboard_interactive_respond(plain)
+                    .await
+                    .map_err(|err| {
+                        TransportError::Authentication(format!(
+                            "SSH keyboard-interactive response failed: {err}"
+                        ))
+                    })?;
+            }
+        }
+    }
+
+    Err(TransportError::Authentication(
+        "SSH keyboard-interactive exceeded maximum challenge rounds".to_owned(),
+    ))
 }
 
 async fn resolve_hash_alg(
@@ -1560,12 +1736,15 @@ mod tests {
         }
     }
 
-    async fn spawn_mock_server(state: MockSshServerState) -> TestServerHandle {
+    async fn spawn_mock_server_with_key_seed(
+        state: MockSshServerState,
+        key_seed: u8,
+    ) -> TestServerHandle {
         let server_config = Arc::new(server::Config {
             inactivity_timeout: None,
             auth_rejection_time: Duration::from_millis(5),
             auth_rejection_time_initial: Some(Duration::from_millis(5)),
-            keys: vec![deterministic_ed25519_key(7)],
+            keys: vec![deterministic_ed25519_key(key_seed)],
             ..Default::default()
         });
 
@@ -1595,6 +1774,10 @@ mod tests {
             open_sessions,
             factory,
         }
+    }
+
+    async fn spawn_mock_server(state: MockSshServerState) -> TestServerHandle {
+        spawn_mock_server_with_key_seed(state, 7).await
     }
 
     struct RejectAllHostKeys;
@@ -1654,7 +1837,7 @@ mod tests {
             .with_auth(SshAuthCredentials::Password(SecretString::new("hunter2")))
             .with_size(TerminalSize::new(100, 30))
             .with_keepalive(Some(Duration::from_secs(5)), 2)
-            .with_host_key_policy(HostKeyPolicy::AcceptNew);
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll);
 
         let (transport, mut events) = server
             .connect(config)
@@ -1774,6 +1957,7 @@ mod tests {
 
         let config = SshConfig::new("127.0.0.1", "alice")
             .with_port(server.port)
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
             .with_auth(SshAuthCredentials::PrivateKeyPem {
                 private_key_pem: SecretString::new(pem.clone()),
                 passphrase: None,
@@ -1793,6 +1977,7 @@ mod tests {
 
         let file_config = SshConfig::new("127.0.0.1", "alice")
             .with_port(server.port)
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
             .with_auth(SshAuthCredentials::PrivateKeyFile {
                 path: temp.path().to_path_buf(),
                 passphrase: None,
@@ -1822,6 +2007,7 @@ mod tests {
 
         let wrong_pw = SshConfig::new("127.0.0.1", "bob")
             .with_port(server.port)
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
             .with_auth(SshAuthCredentials::Password(SecretString::new("wrong")));
         let err = match server.connect(wrong_pw).await {
             Ok(_) => panic!("wrong password must fail"),
@@ -1861,6 +2047,7 @@ mod tests {
 
         let config = SshConfig::new("127.0.0.1", "recon")
             .with_port(server.port)
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
             .with_auth(SshAuthCredentials::Password(SecretString::new("pw")))
             .with_reconnect(ReconnectPolicy::exponential(
                 3,
@@ -1915,6 +2102,422 @@ mod tests {
         assert_eq!(
             transport.exec_oneshot("ping").await.expect("ping"),
             "pong\n"
+        );
+        transport.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn accept_new_tofu_accepts_first_verifies_match_and_rejects_changed_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kh_store = Arc::new(KnownHostsStore::at_path(dir.path().join("known_hosts")));
+
+        let state = MockSshServerState {
+            expected_user: "tofu".to_owned(),
+            expected_password: Some("pw".to_owned()),
+            accepted_pubkey: None,
+            exec_outputs: HashMap::new(),
+            last_resize: Arc::new(StdMutex::new(None)),
+            open_sessions: Arc::new(AtomicU32::new(0)),
+        };
+
+        let server1 = spawn_mock_server_with_key_seed(state.clone(), 7).await;
+        let cfg = || {
+            SshConfig::new("tofu.internal", "tofu")
+                .with_port(server1.port)
+                .with_auth(SshAuthCredentials::Password(SecretString::new("pw")))
+                .with_host_key_policy(HostKeyPolicy::AcceptNewWithStore {
+                    store: Arc::clone(&kh_store),
+                })
+        };
+
+        // 1. First connection: trust on first use & persist.
+        let (t1, _ev1) = server1
+            .connect(cfg())
+            .await
+            .expect("first TOFU connection should trust and succeed");
+        assert_eq!(kh_store.len(), 1);
+        t1.close().await.expect("close t1");
+
+        // 2. Reconnect with same key after reloading store from disk: succeeds.
+        let reloaded_store = Arc::new(KnownHostsStore::at_path(dir.path().join("known_hosts")));
+        let cfg_reloaded = SshConfig::new("tofu.internal", "tofu")
+            .with_port(server1.port)
+            .with_auth(SshAuthCredentials::Password(SecretString::new("pw")))
+            .with_host_key_policy(HostKeyPolicy::AcceptNewWithStore {
+                store: Arc::clone(&reloaded_store),
+            });
+        let (t2, _ev2) = server1
+            .connect(cfg_reloaded)
+            .await
+            .expect("reconnect with matching trusted key should succeed");
+        t2.close().await.expect("close t2");
+
+        // 3. Different key on same host & port: rejected as potential MITM with both fingerprints.
+        let server_mitm = spawn_mock_server_with_key_seed(state, 99).await;
+        let cfg_mitm = SshConfig::new("tofu.internal", "tofu")
+            .with_port(server_mitm.port)
+            .with_auth(SshAuthCredentials::Password(SecretString::new("pw")))
+            .with_host_key_policy(HostKeyPolicy::AcceptNewWithStore {
+                store: reloaded_store,
+            });
+        let err = match server_mitm.connect(cfg_mitm).await {
+            Ok(_) => panic!("changed server host key must be rejected"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            matches!(err, TransportError::Connection(_)) && msg.contains("CHANGED"),
+            "expected MITM host key change error, got: {err:?}"
+        );
+        assert!(msg.contains("expected fingerprint"));
+        assert!(msg.contains("presented fingerprint"));
+    }
+
+    #[tokio::test]
+    async fn kbd_interactive_2fa_succeeds_and_wrong_otp_rejects() {
+        use std::borrow::Cow;
+
+        #[derive(Clone)]
+        struct TwoFactorServerState {
+            expected_user: String,
+            expected_password: String,
+            expected_otp: String,
+        }
+
+        struct TwoFactorHandler {
+            state: TwoFactorServerState,
+            stage: u8,
+        }
+
+        impl server::Handler for TwoFactorHandler {
+            type Error = russh::Error;
+
+            async fn auth_keyboard_interactive<'a>(
+                &'a mut self,
+                user: &str,
+                _submethods: &str,
+                mut response: Option<server::Response<'a>>,
+            ) -> Result<Auth, Self::Error> {
+                if user != self.state.expected_user {
+                    return Ok(Auth::reject());
+                }
+                match (self.stage, response.as_mut()) {
+                    (0, None) => {
+                        self.stage = 1;
+                        Ok(Auth::Partial {
+                            name: Cow::Borrowed("KazeTerm 2FA"),
+                            instructions: Cow::Borrowed("Enter password and authenticator OTP"),
+                            prompts: Cow::Owned(vec![
+                                (Cow::Borrowed("Password: "), false),
+                                (Cow::Borrowed("OTP code: "), true),
+                            ]),
+                        })
+                    }
+                    (1, Some(resp)) => {
+                        let pw = resp.next().unwrap_or_default();
+                        let otp = resp.next().unwrap_or_default();
+                        if pw.as_ref() == self.state.expected_password.as_bytes()
+                            && otp.as_ref() == self.state.expected_otp.as_bytes()
+                        {
+                            Ok(Auth::Accept)
+                        } else {
+                            Ok(Auth::reject())
+                        }
+                    }
+                    _ => Ok(Auth::reject()),
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<Msg>,
+                reply: ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: ChannelId,
+                _term: &str,
+                _col_width: u32,
+                _row_height: u32,
+                _pix_width: u32,
+                _pix_height: u32,
+                _modes: &[(Pty, u32)],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                Ok(())
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: ChannelId,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                session.data(channel, Bytes::from_static(b"2fa-ok\r\n"))?;
+                Ok(())
+            }
+        }
+
+        let state = TwoFactorServerState {
+            expected_user: "secops".to_owned(),
+            expected_password: "first-factor".to_owned(),
+            expected_otp: "654321".to_owned(),
+        };
+        let server_config = Arc::new(server::Config {
+            inactivity_timeout: None,
+            auth_rejection_time: Duration::from_millis(5),
+            auth_rejection_time_initial: Some(Duration::from_millis(5)),
+            keys: vec![deterministic_ed25519_key(21)],
+            ..Default::default()
+        });
+        let factory: StreamFactory = Arc::new(move |_h, _p| {
+            let server_config = Arc::clone(&server_config);
+            let state = state.clone();
+            Box::pin(async move {
+                let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let handler = TwoFactorHandler { state, stage: 0 };
+                    if let Ok(session) =
+                        russh::server::run_stream(server_config, server_stream, handler).await
+                    {
+                        let _ = session.await;
+                    }
+                });
+                Ok(Box::new(client_stream) as Box<dyn SshByteStream>)
+            })
+        });
+
+        let ok_responder: KeyboardInteractiveResponder = Arc::new(|req| {
+            Box::pin(async move {
+                assert_eq!(req.prompts.len(), 2);
+                Ok(vec![
+                    SecretString::new("first-factor"),
+                    SecretString::new("654321"),
+                ])
+            })
+        });
+        let ok_cfg = SshConfig::new("2fa.internal", "secops")
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
+            .with_auth(SshAuthCredentials::KeyboardInteractive {
+                responder: ok_responder,
+            });
+        let (transport, mut events) =
+            SshTransport::connect_with_stream_factory(ok_cfg, Arc::clone(&factory))
+                .await
+                .expect("2FA keyboard-interactive auth should succeed");
+
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !String::from_utf8_lossy(&out).contains("2fa-ok") {
+                if let Some(SessionEvent::Output(chunk)) = events.recv().await {
+                    out.extend_from_slice(&chunk);
+                }
+            }
+        })
+        .await
+        .expect("should receive shell output after 2FA");
+        transport.close().await.expect("close");
+
+        let bad_responder: KeyboardInteractiveResponder = Arc::new(|_req| {
+            Box::pin(async move {
+                Ok(vec![
+                    SecretString::new("first-factor"),
+                    SecretString::new("000000"),
+                ])
+            })
+        });
+        let bad_cfg = SshConfig::new("2fa.internal", "secops")
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
+            .with_auth(SshAuthCredentials::KeyboardInteractive {
+                responder: bad_responder,
+            });
+        let err = match SshTransport::connect_with_stream_factory(bad_cfg, factory).await {
+            Ok(_) => panic!("wrong OTP must fail keyboard-interactive auth"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, TransportError::Authentication(_)));
+    }
+
+    #[tokio::test]
+    async fn auto_reconnect_reregisters_remote_port_forwards() {
+        let tcpip_forward_calls = Arc::new(AtomicU32::new(0));
+
+        #[derive(Clone)]
+        struct FwdReconnectState {
+            calls: Arc<AtomicU32>,
+        }
+
+        struct FwdReconnectHandler {
+            state: FwdReconnectState,
+        }
+
+        impl server::Handler for FwdReconnectHandler {
+            type Error = russh::Error;
+
+            async fn auth_password(&mut self, user: &str, pw: &str) -> Result<Auth, Self::Error> {
+                if user == "fwd" && pw == "pw" {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<Msg>,
+                reply: ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: ChannelId,
+                _term: &str,
+                _w: u32,
+                _h: u32,
+                _pw: u32,
+                _ph: u32,
+                _modes: &[(Pty, u32)],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                Ok(())
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: ChannelId,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                session.data(channel, Bytes::from_static(b"ready\r\n"))?;
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                if data == b"__DROP__" {
+                    session.close(channel)?;
+                }
+                Ok(())
+            }
+
+            async fn tcpip_forward(
+                &mut self,
+                _address: &str,
+                port: &mut u32,
+                _session: &mut Session,
+            ) -> Result<bool, Self::Error> {
+                self.state.calls.fetch_add(1, Ordering::AcqRel);
+                if *port == 0 {
+                    *port = 9000;
+                }
+                Ok(true)
+            }
+        }
+
+        let state = FwdReconnectState {
+            calls: Arc::clone(&tcpip_forward_calls),
+        };
+        let server_config = Arc::new(server::Config {
+            inactivity_timeout: None,
+            auth_rejection_time: Duration::from_millis(5),
+            auth_rejection_time_initial: Some(Duration::from_millis(5)),
+            keys: vec![deterministic_ed25519_key(31)],
+            ..Default::default()
+        });
+        let factory: StreamFactory = Arc::new(move |_h, _p| {
+            let server_config = Arc::clone(&server_config);
+            let state = state.clone();
+            Box::pin(async move {
+                let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let handler = FwdReconnectHandler { state };
+                    if let Ok(session) =
+                        russh::server::run_stream(server_config, server_stream, handler).await
+                    {
+                        let _ = session.await;
+                    }
+                });
+                Ok(Box::new(client_stream) as Box<dyn SshByteStream>)
+            })
+        });
+
+        let config = SshConfig::new("127.0.0.1", "fwd")
+            .with_host_key_policy(HostKeyPolicy::InsecureAcceptAll)
+            .with_auth(SshAuthCredentials::Password(SecretString::new("pw")))
+            .with_reconnect(ReconnectPolicy::exponential(
+                3,
+                Duration::from_millis(20),
+                Duration::from_millis(60),
+            ));
+        let (transport, mut events) = SshTransport::connect_with_stream_factory(config, factory)
+            .await
+            .expect("connect");
+
+        let _fwd = transport
+            .start_port_forward(core_types::PortForwardRule::Remote {
+                bind_address: "127.0.0.1".to_owned(),
+                bind_port: 19000,
+                target_host: "127.0.0.1".to_owned(),
+                target_port: 8080,
+            })
+            .await
+            .expect("start remote forward");
+        assert_eq!(tcpip_forward_calls.load(Ordering::Acquire), 1);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = events.recv().await {
+                if matches!(ev, SessionEvent::Output(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial banner");
+
+        transport
+            .send_input(Bytes::from_static(b"__DROP__"))
+            .await
+            .expect("drop trigger");
+
+        let mut saw_reconnecting = false;
+        let mut saw_reconnected = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    SessionEvent::StateChanged(ConnectionState::Reconnecting { .. }) => {
+                        saw_reconnecting = true;
+                    }
+                    SessionEvent::StateChanged(ConnectionState::Connected) if saw_reconnecting => {
+                        saw_reconnected = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("reconnected");
+
+        assert!(saw_reconnecting && saw_reconnected);
+        assert!(
+            tcpip_forward_calls.load(Ordering::Acquire) >= 2,
+            "remote forward must be re-registered on reconnect, calls={}",
+            tcpip_forward_calls.load(Ordering::Acquire)
         );
         transport.close().await.expect("close");
     }

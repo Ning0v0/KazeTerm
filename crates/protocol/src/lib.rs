@@ -2,6 +2,7 @@
 
 pub mod forward;
 pub mod jump;
+pub mod known_hosts;
 pub mod local_pty;
 pub mod metrics;
 pub mod sftp;
@@ -9,6 +10,7 @@ pub mod ssh;
 
 pub use forward::{PortForwardHandle, PortForwardManager};
 pub use jump::{JumpHopConfig, ProxyJumpChain};
+pub use known_hosts::{KnownHostRecord, KnownHostsStore, default_known_hosts_path};
 pub use local_pty::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
 pub use metrics::{
     CpuCounters, CpuSample, DEFAULT_METRICS_HISTORY_CAPACITY, DEFAULT_METRICS_POLL_INTERVAL,
@@ -20,7 +22,8 @@ pub use sftp::{
     upload_file_with_progress,
 };
 pub use ssh::{
-    HostKeyInfo, HostKeyPolicy, HostKeyVerifier, ReconnectPolicy, SshAuthCredentials,
+    HostKeyInfo, HostKeyPolicy, HostKeyVerifier, KeyboardInteractivePrompt,
+    KeyboardInteractiveRequest, KeyboardInteractiveResponder, ReconnectPolicy, SshAuthCredentials,
     SshByteStream, SshConfig, SshTransport, StreamFactory,
 };
 

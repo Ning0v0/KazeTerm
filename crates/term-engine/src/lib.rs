@@ -15,7 +15,7 @@ pub use highlight::{
     CellHighlightSpan, HighlightEngine, HighlightError, HighlightRgb, HighlightRgba,
     HighlightRuleConfig, HighlightStyle,
 };
-pub use osc7::{MAX_OSC7_PAYLOAD_BYTES, Osc7Tracker, parse_osc7_uri};
+pub use osc7::{MAX_OSC7_PAYLOAD_BYTES, Osc7Tracker, extract_cwd_from_prompt_line, parse_osc7_uri};
 pub use osc133::{
     CommandBlock, MAX_COMMAND_BLOCKS, MAX_OSC133_PAYLOAD_BYTES, Osc133Event, Osc133Tracker,
     parse_osc133_payload,

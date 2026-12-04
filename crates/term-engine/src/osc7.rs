@@ -1,4 +1,9 @@
-//! Stream-safe `OSC 7` working-directory tracker and RFC 8089 `file://` URI parser.
+//! Stream-safe `OSC 7` working-directory tracker, RFC 8089 `file://` URI parser,
+//! and prompt-regex working-directory fallback heuristic.
+
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 /// Maximum buffered `OSC 7` payload bytes retained per sequence (`8 KiB`).
 pub const MAX_OSC7_PAYLOAD_BYTES: usize = 8 * 1024;
@@ -16,7 +21,8 @@ enum ParserState {
     OverflowEsc,
 }
 
-/// Streaming zero-allocation-hot-path tracker for terminal `OSC 7` working-directory sequences.
+/// Streaming zero-allocation-hot-path tracker for terminal `OSC 7` working-directory sequences,
+/// with optional prompt-line regex fallback when `OSC 7` has never been emitted by the shell.
 ///
 /// Supports both `BEL` (`\x1b]7;<uri>\x07`) and `ST` (`\x1b]7;<uri>\x1b\\`) terminators across
 /// arbitrary byte chunk splits without unbounded buffering.
@@ -24,7 +30,8 @@ enum ParserState {
 pub struct Osc7Tracker {
     state: ParserState,
     payload: Vec<u8>,
-    current_dir: Option<String>,
+    osc7_dir: Option<String>,
+    fallback_dir: Option<String>,
     generation: u64,
 }
 
@@ -40,19 +47,45 @@ impl Osc7Tracker {
         Self {
             state: ParserState::Ground,
             payload: Vec::new(),
-            current_dir: None,
+            osc7_dir: None,
+            fallback_dir: None,
             generation: 0,
         }
     }
 
-    /// Return the latest valid decoded POSIX working directory, if any `OSC 7` has been seen.
+    /// Return the latest active working directory (`OSC 7` if seen, else prompt fallback).
     pub fn current_dir(&self) -> Option<&str> {
-        self.current_dir.as_deref()
+        self.osc7_dir.as_deref().or(self.fallback_dir.as_deref())
+    }
+
+    /// Returns `true` once an authoritative `OSC 7` sequence has been received.
+    pub fn has_osc7_dir(&self) -> bool {
+        self.osc7_dir.is_some()
     }
 
     /// Monotonically increasing counter incremented whenever [`Self::current_dir`] changes value.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Update fallback CWD detected from a prompt line unless `OSC 7` has already been seen.
+    ///
+    /// Authoritative `OSC 7` updates always take strict precedence over prompt regex heuristics.
+    pub fn update_fallback_dir(&mut self, raw_dir: &str) -> bool {
+        if self.osc7_dir.is_some() {
+            return false;
+        }
+        let trimmed = raw_dir.trim();
+        if !trimmed.starts_with('/') {
+            return false;
+        }
+        let normalized = normalize_posix_abs_path(trimmed);
+        if self.fallback_dir.as_deref() == Some(normalized.as_str()) {
+            return false;
+        }
+        self.fallback_dir = Some(normalized);
+        self.generation = self.generation.saturating_add(1);
+        true
     }
 
     /// Scan `bytes` for `OSC 7` sequences, returning the last valid parsed POSIX directory in this chunk.
@@ -172,14 +205,36 @@ impl Osc7Tracker {
             .and_then(parse_osc7_uri);
         self.payload.clear();
 
-        if let Some(ref parsed) = dir
-            && self.current_dir.as_deref() != Some(parsed.as_str())
-        {
-            self.current_dir = Some(parsed.clone());
-            self.generation = self.generation.saturating_add(1);
+        if let Some(ref parsed) = dir {
+            if self.current_dir() != Some(parsed.as_str()) {
+                self.generation = self.generation.saturating_add(1);
+            }
+            self.osc7_dir = Some(parsed.clone());
+            self.fallback_dir = None;
         }
         dir
     }
+}
+
+/// Extract a best-effort POSIX working directory from common shell prompt lines (e.g.
+/// `user@host:/var/log$`, `[root@web /etc/ssh]#`, `dev@mac /opt/app %`, `➜ /srv/www ❯`).
+///
+/// Used purely as a fallback when the remote/local shell has not emitted `OSC 7`.
+pub fn extract_cwd_from_prompt_line(line: &str) -> Option<String> {
+    static PROMPT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PROMPT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?::|\s+)|\[[^\]]+\s+|➜\s+)(?P<path>/[^\s\]$#%❯]*)(?:\])?\s*[$#%❯]\s*$",
+        )
+        .expect("prompt cwd regex compiles")
+    });
+
+    let captures = re.captures(line.trim_end())?;
+    let raw_path = captures.name("path")?.as_str();
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+    Some(normalize_posix_abs_path(raw_path))
 }
 
 /// Parse an `OSC 7` RFC 8089 `file://` URI into a clean, normalized POSIX absolute path.
@@ -348,5 +403,44 @@ mod tests {
         let recovered = tracker.feed_bytes(b"\x1b]7;file:///broken\x1b]7;file:///var/www\x07");
         assert_eq!(recovered.as_deref(), Some("/var/www"));
         assert_eq!(tracker.current_dir(), Some("/var/www"));
+    }
+
+    #[test]
+    fn prompt_regex_fallback_extracts_posix_paths_and_respects_osc7_precedence() {
+        assert_eq!(
+            extract_cwd_from_prompt_line("alice@prod-01:/var/log/nginx$ "),
+            Some("/var/log/nginx".to_owned())
+        );
+        assert_eq!(
+            extract_cwd_from_prompt_line("[root@bastion /etc/ssh/]#"),
+            Some("/etc/ssh".to_owned())
+        );
+        assert_eq!(
+            extract_cwd_from_prompt_line("dev@mac /opt/app % "),
+            Some("/opt/app".to_owned())
+        );
+        assert_eq!(
+            extract_cwd_from_prompt_line("➜  /srv/www  ❯ "),
+            Some("/srv/www".to_owned())
+        );
+        assert_eq!(extract_cwd_from_prompt_line("GET /api/v1/health 200"), None);
+        assert_eq!(extract_cwd_from_prompt_line("plain log line /tmp/x"), None);
+
+        let mut tracker = Osc7Tracker::new();
+        assert!(tracker.update_fallback_dir("/var/log/"));
+        assert_eq!(tracker.current_dir(), Some("/var/log"));
+        assert!(!tracker.has_osc7_dir());
+
+        // Same normalized fallback path does not bump generation.
+        let gen_before = tracker.generation();
+        assert!(!tracker.update_fallback_dir("/var//log/."));
+        assert_eq!(tracker.generation(), gen_before);
+
+        // Once OSC 7 arrives, it takes strict precedence and fallback updates are ignored.
+        tracker.feed_bytes(b"\x1b]7;file:///srv/osc7\x07");
+        assert!(tracker.has_osc7_dir());
+        assert_eq!(tracker.current_dir(), Some("/srv/osc7"));
+        assert!(!tracker.update_fallback_dir("/tmp/should-not-override"));
+        assert_eq!(tracker.current_dir(), Some("/srv/osc7"));
     }
 }

@@ -3,6 +3,8 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    hash::Hash,
+    ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -10,13 +12,14 @@ use std::{
 
 use core_types::{Bytes, ConnectionState, SessionEvent, SessionTransport, TerminalSize};
 use gpui_kit::{
-    App, BorderStyle, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontFallbacks,
-    FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, ScrollDelta as GpuiScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    App, BorderStyle, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollDelta as GpuiScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
-    UnderlineStyle, Window, canvas, component::ActiveTheme as _, div, fill, outline, point, px,
-    size,
+    UTF16Selection, UnderlineStyle, Window, canvas, component::ActiveTheme as _, div, fill,
+    outline, point, px, size,
 };
 use intelligence::CompletionKind;
 use protocol::SessionEventReceiver;
@@ -33,10 +36,18 @@ use crate::{
     terminal_palette::{TerminalPalette, coalesce_row_backgrounds_with_highlights, rgb_bytes},
     workspace::WorkspaceHighlightHandle,
     workspace::intelligence_state::WorkspaceIntelligenceHandle,
+    workspace::session_manager::WorkspaceVaultHandle,
 };
+
+fn record_terminal_vault_activity(cx: &App) {
+    if let Some(handle) = cx.try_global::<WorkspaceVaultHandle>() {
+        handle.idle_lock.record_activity();
+    }
+}
 
 const FRAME_PACING_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+const GLYPH_CACHE_GEN_CAP: usize = MAX_GLYPH_CACHE_ENTRIES / 2;
 
 pub(crate) fn tokio_handle() -> tokio::runtime::Handle {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -68,12 +79,24 @@ pub fn encode_injected_command(command: &str, execute: bool) -> Vec<u8> {
     }
 }
 
+pub type SessionStateHook = Arc<dyn Fn(&ConnectionState) + Send + Sync>;
+
 /// Spawn the background Tokio loop feeding PTY/SSH output into [`TerminalEngine`]
 /// and flushing terminal query replies (e.g. DSR `\x1b[6n`) back to the transport.
 pub fn spawn_session_pump(
     engine: Arc<TerminalEngine>,
     transport: Arc<dyn SessionTransport>,
+    events: SessionEventReceiver,
+) -> tokio::task::JoinHandle<()> {
+    spawn_session_pump_with_state_hook(engine, transport, events, None)
+}
+
+/// Spawn the PTY/SSH output pump while invoking `on_state_change` on connection state transitions.
+pub fn spawn_session_pump_with_state_hook(
+    engine: Arc<TerminalEngine>,
+    transport: Arc<dyn SessionTransport>,
     mut events: SessionEventReceiver,
+    on_state_change: Option<SessionStateHook>,
 ) -> tokio::task::JoinHandle<()> {
     tokio_handle().spawn(async move {
         while let Some(event) = events.recv().await {
@@ -84,11 +107,17 @@ pub fn spawn_session_pump(
                         let _ = transport.send_input(Bytes::from(reply)).await;
                     }
                 }
-                SessionEvent::StateChanged(ConnectionState::Disconnected { .. }) => break,
+                SessionEvent::StateChanged(state) => {
+                    if let Some(hook) = &on_state_change {
+                        hook(&state);
+                    }
+                    if matches!(state, ConnectionState::Disconnected { .. }) {
+                        break;
+                    }
+                }
                 SessionEvent::CwdChanged(_)
                 | SessionEvent::PromptMark { .. }
-                | SessionEvent::SysMetrics(_)
-                | SessionEvent::StateChanged(_) => {}
+                | SessionEvent::SysMetrics(_) => {}
             }
         }
     })
@@ -131,9 +160,10 @@ impl Default for TerminalFontConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GlyphKey {
     ch: char,
+    zerowidth: Option<Box<[char]>>,
     bold: bool,
     italic: bool,
     underline: bool,
@@ -142,10 +172,82 @@ struct GlyphKey {
     fg_bits: [u32; 4],
 }
 
+/// Format a base cell character plus any trailing zero-width combining codepoints
+/// (combining diacritics, variation selectors, or Emoji ZWJ sequences) for shaping.
+fn format_cell_cluster(ch: char, zerowidth: Option<&[char]>) -> String {
+    match zerowidth {
+        None | Some([]) => {
+            let mut s = String::with_capacity(ch.len_utf8());
+            s.push(ch);
+            s
+        }
+        Some(extra) => {
+            let mut s = String::with_capacity(ch.len_utf8() + extra.len() * 4);
+            s.push(ch);
+            for &zw in extra {
+                s.push(zw);
+            }
+            s
+        }
+    }
+}
+
+/// Bounded two-generation LRU cache (`hot` + `cold`, total `<= 2 * half_cap`) avoiding full-cache flush cliffs.
+#[derive(Debug, Clone)]
+struct BoundedGlyphMap<K, V> {
+    half_cap: usize,
+    hot: HashMap<K, V>,
+    cold: HashMap<K, V>,
+}
+
+impl<K: Eq + Hash, V> BoundedGlyphMap<K, V> {
+    fn new(half_cap: usize) -> Self {
+        let cap = half_cap.max(1);
+        Self {
+            half_cap: cap,
+            hot: HashMap::with_capacity(cap),
+            cold: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.hot.len() + self.cold.len()
+    }
+
+    fn clear(&mut self) {
+        self.hot.clear();
+        self.cold.clear();
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V>
+    where
+        K: Clone,
+    {
+        if self.hot.contains_key(key) {
+            return self.hot.get(key);
+        }
+        let val = self.cold.remove(key)?;
+        if self.hot.len() >= self.half_cap {
+            self.cold = std::mem::take(&mut self.hot);
+        }
+        self.hot.insert(key.clone(), val);
+        self.hot.get(key)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        self.cold.remove(&key);
+        if !self.hot.contains_key(&key) && self.hot.len() >= self.half_cap {
+            self.cold = std::mem::take(&mut self.hot);
+        }
+        self.hot.insert(key, val);
+    }
+}
+
 struct GlyphCache {
     font_size_bits: u32,
     scale_bits: u32,
-    entries: HashMap<GlyphKey, ShapedLine>,
+    entries: BoundedGlyphMap<GlyphKey, ShapedLine>,
 }
 
 impl GlyphCache {
@@ -153,7 +255,7 @@ impl GlyphCache {
         Self {
             font_size_bits: 0,
             scale_bits: 0,
-            entries: HashMap::new(),
+            entries: BoundedGlyphMap::new(GLYPH_CACHE_GEN_CAP),
         }
     }
 
@@ -167,17 +269,23 @@ impl GlyphCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_shape(
         &mut self,
         ch: char,
+        zerowidth: Option<&[char]>,
         flags: CellFlags,
         fg: Hsla,
         font_size: Pixels,
         base_font: &Font,
         window: &Window,
     ) -> ShapedLine {
+        let normalized_zw = zerowidth
+            .filter(|z| !z.is_empty())
+            .map(|z| z.to_vec().into_boxed_slice());
         let key = GlyphKey {
             ch,
+            zerowidth: normalized_zw,
             bold: flags.is_bold(),
             italic: flags.is_italic(),
             underline: flags.has_any_underline(),
@@ -195,10 +303,6 @@ impl GlyphCache {
             return cached.clone();
         }
 
-        if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
-            self.entries.clear();
-        }
-
         let mut font = base_font.clone();
         if key.bold {
             font.weight = FontWeight::BOLD;
@@ -207,8 +311,7 @@ impl GlyphCache {
             font.style = FontStyle::Italic;
         }
 
-        let mut buf = [0u8; 4];
-        let text = ch.encode_utf8(&mut buf);
+        let text = format_cell_cluster(ch, key.zerowidth.as_deref());
         let run = TextRun {
             len: text.len(),
             font,
@@ -225,13 +328,140 @@ impl GlyphCache {
             }),
         };
 
-        let shaped =
-            window
-                .text_system()
-                .shape_line(text.to_owned().into(), font_size, &[run], None);
+        let shaped = window
+            .text_system()
+            .shape_line(text.into(), font_size, &[run], None);
         self.entries.insert(key, shaped.clone());
         shaped
     }
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn utf16_offset_to_byte(s: &str, utf16_offset: usize) -> usize {
+    let mut acc = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if acc >= utf16_offset {
+            return byte_idx;
+        }
+        acc += ch.len_utf16();
+    }
+    s.len()
+}
+
+fn utf16_range_to_utf8(s: &str, range_utf16: Range<usize>) -> (Range<usize>, Range<usize>) {
+    let total = utf16_len(s);
+    let start_16 = range_utf16.start.min(total);
+    let end_16 = range_utf16.end.clamp(start_16, total);
+    let start_b = utf16_offset_to_byte(s, start_16);
+    let end_b = utf16_offset_to_byte(s, end_16);
+    (start_16..end_16, start_b..end_b)
+}
+
+/// Pure-Rust IME preedit/marked composition buffer for [`TerminalView`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ImeState {
+    marked_text: Option<String>,
+    marked_selected_utf16: Option<Range<usize>>,
+}
+
+impl ImeState {
+    fn is_composing(&self) -> bool {
+        self.marked_text.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    fn marked_text(&self) -> Option<&str> {
+        self.marked_text.as_deref().filter(|s| !s.is_empty())
+    }
+
+    fn marked_range_utf16(&self) -> Option<Range<usize>> {
+        self.marked_text().map(|s| 0..utf16_len(s))
+    }
+
+    fn selected_range_utf16(&self) -> UTF16Selection {
+        match self.marked_text() {
+            Some(text) => {
+                let total = utf16_len(text);
+                let range = self
+                    .marked_selected_utf16
+                    .as_ref()
+                    .map(|r| r.start.min(total)..r.end.min(total))
+                    .unwrap_or(total..total);
+                UTF16Selection {
+                    range,
+                    reversed: false,
+                }
+            }
+            None => UTF16Selection {
+                range: 0..0,
+                reversed: false,
+            },
+        }
+    }
+
+    fn text_for_range_utf16(&self, range: Range<usize>) -> Option<(Range<usize>, String)> {
+        let text = self.marked_text()?;
+        let (adj_16, byte_range) = utf16_range_to_utf8(text, range);
+        Some((adj_16, text[byte_range].to_owned()))
+    }
+
+    fn set_marked(&mut self, new_text: &str, new_selected_range: Option<Range<usize>>) {
+        if new_text.is_empty() {
+            self.unmark();
+            return;
+        }
+        let total = utf16_len(new_text);
+        self.marked_text = Some(new_text.to_owned());
+        self.marked_selected_utf16 = new_selected_range
+            .map(|r| r.start.min(total)..r.end.min(total))
+            .or(Some(total..total));
+    }
+
+    fn unmark(&mut self) {
+        self.marked_text = None;
+        self.marked_selected_utf16 = None;
+    }
+
+    fn commit(&mut self, text: &str) -> String {
+        self.unmark();
+        text.to_owned()
+    }
+}
+
+/// Return `true` when `ks` is an unmodified printable keystroke that should flow through
+/// the OS IME / `EntityInputHandler` rather than being sent raw from `handle_key_down`.
+fn is_direct_text_keystroke(ks: &Keystroke) -> bool {
+    let mods = ks.modifiers;
+    if mods.control || mods.alt || mods.platform || mods.function {
+        return false;
+    }
+    let key_lower = ks.key.to_ascii_lowercase();
+    if matches!(
+        key_lower.as_str(),
+        "enter"
+            | "return"
+            | "tab"
+            | "backspace"
+            | "escape"
+            | "delete"
+            | "insert"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+    ) {
+        return false;
+    }
+    ks.key_char
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && !s.chars().all(char::is_control))
+        || key_lower == "space"
 }
 
 struct TerminalPrepaintState {
@@ -256,6 +486,8 @@ pub struct TerminalView {
     last_size: Rc<Cell<TerminalSize>>,
     prompt_tracker: PromptInputTracker,
     autocomplete: AutocompletePopupState,
+    ime: ImeState,
+    last_ime_cursor: Option<(usize, usize)>,
     highlight_enabled: bool,
     is_selecting: bool,
     scroll_pixel_remainder: f32,
@@ -271,7 +503,23 @@ impl TerminalView {
         events: SessionEventReceiver,
         cx: &mut Context<Self>,
     ) -> Self {
-        let pump_task = spawn_session_pump(Arc::clone(&engine), Arc::clone(&transport), events);
+        Self::new_with_state_hook(engine, transport, events, None, cx)
+    }
+
+    /// Construct a [`TerminalView`] with an optional [`SessionStateHook`] triggered on reconnect transitions.
+    pub fn new_with_state_hook(
+        engine: Arc<TerminalEngine>,
+        transport: Arc<dyn SessionTransport>,
+        events: SessionEventReceiver,
+        on_state_change: Option<SessionStateHook>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pump_task = spawn_session_pump_with_state_hook(
+            Arc::clone(&engine),
+            Arc::clone(&transport),
+            events,
+            on_state_change,
+        );
         let pacing_engine = Arc::clone(&engine);
         let pacing_task = cx.spawn(async move |this, cx| {
             loop {
@@ -314,6 +562,8 @@ impl TerminalView {
             last_size: Rc::new(Cell::new(initial_size)),
             prompt_tracker: PromptInputTracker::new(),
             autocomplete: AutocompletePopupState::new(),
+            ime: ImeState::default(),
+            last_ime_cursor: None,
             highlight_enabled: true,
             is_selecting: false,
             scroll_pixel_remainder: 0.0,
@@ -441,6 +691,7 @@ impl TerminalView {
         let buf = self.prompt_tracker.buffer();
         if !intel.state.autocomplete_enabled()
             || snap.is_alt_screen()
+            || self.ime.is_composing()
             || self.prompt_tracker.is_suppressed()
             || buf.is_empty()
             || buf.starts_with(char::is_whitespace)
@@ -452,6 +703,22 @@ impl TerminalView {
             .state
             .complete(buf, self.prompt_tracker.cursor_byte(), 8);
         self.autocomplete.update(buf, cands);
+    }
+
+    fn commit_text_input(&mut self, text: &str, cx: &mut Context<Self>) {
+        record_terminal_vault_activity(cx);
+        if text.is_empty() {
+            return;
+        }
+        let snap = self.engine.snapshot();
+        self.last_cursor.set((snap.cursor.row, snap.cursor.col));
+        let cursor_row_text = snap.line_text(snap.cursor.row);
+        self.prompt_tracker
+            .handle_paste(text, snap.is_alt_screen(), cursor_row_text.as_deref());
+        self.refresh_autocomplete(&snap, cx);
+        self.engine.scroll_to_bottom();
+        self.send_bytes(text.as_bytes().to_vec());
+        cx.notify();
     }
 
     fn accept_completion_at(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
@@ -485,12 +752,14 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        record_terminal_vault_activity(cx);
         if is_copy_shortcut(&event.keystroke) {
             if let Some(text) = self.engine.selected_text()
                 && !text.is_empty()
             {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            cx.stop_propagation();
             return;
         }
 
@@ -511,6 +780,19 @@ impl TerminalView {
                 self.send_bytes(encode_paste(&text, snap.bracketed_paste));
                 cx.notify();
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        let mods = event.keystroke.modifiers;
+        if self.ime.is_composing() && !mods.control && !mods.alt && !mods.platform {
+            // Allow OS IME candidate window to handle Enter/Escape/Backspace/Arrows/Space.
+            return;
+        }
+
+        if is_direct_text_keystroke(&event.keystroke) {
+            // Let unmodified printable characters flow to GPUI's `EntityInputHandler` / OS IME
+            // without duplicating bytes here.
             return;
         }
 
@@ -525,18 +807,19 @@ impl TerminalView {
             if let Some(bytes) = encode_keystroke(&event.keystroke, snap.app_cursor_mode) {
                 self.engine.scroll_to_bottom();
                 self.send_bytes(bytes);
+                cx.stop_propagation();
                 cx.notify();
             }
             return;
         }
 
-        let mods = event.keystroke.modifiers;
         let key_lower = event.keystroke.key.to_ascii_lowercase();
 
         if self.autocomplete.is_visible() {
             if key_lower == "escape" && !mods.control && !mods.alt && !mods.shift && !mods.platform
             {
                 self.autocomplete.dismiss(self.prompt_tracker.buffer());
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
@@ -544,6 +827,7 @@ impl TerminalView {
                 || (key_lower == "n" && mods.control && !mods.alt && !mods.platform)
             {
                 self.autocomplete.select_next();
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
@@ -551,6 +835,7 @@ impl TerminalView {
                 || (key_lower == "p" && mods.control && !mods.alt && !mods.platform)
             {
                 self.autocomplete.select_prev();
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
@@ -561,6 +846,7 @@ impl TerminalView {
                 && !mods.platform
                 && self.accept_selected_completion(cx)
             {
+                cx.stop_propagation();
                 return;
             }
         }
@@ -579,6 +865,7 @@ impl TerminalView {
                 .is_some()
             && self.accept_selected_completion(cx)
         {
+            cx.stop_propagation();
             return;
         }
 
@@ -613,6 +900,7 @@ impl TerminalView {
         if let Some(bytes) = encode_keystroke(&event.keystroke, snap.app_cursor_mode) {
             self.engine.scroll_to_bottom();
             self.send_bytes(bytes);
+            cx.stop_propagation();
             cx.notify();
         }
     }
@@ -623,6 +911,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        record_terminal_vault_activity(cx);
         window.focus(&self.focus_handle, cx);
         let (row, col, side) = self.point_to_cell(event.position);
         let snap = self.engine.snapshot();
@@ -711,8 +1000,111 @@ impl Focusable for TerminalView {
     }
 }
 
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (adj, text) = self.ime.text_for_range_utf16(range)?;
+        *adjusted_range = Some(adj);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(self.ime.selected_range_utf16())
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.ime.marked_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime.is_composing() {
+            self.ime.unmark();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let committed = self.ime.commit(text);
+        if committed.is_empty() {
+            cx.notify();
+        } else {
+            self.commit_text_input(&committed, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime.set_marked(new_text, new_selected_range);
+        if self.ime.is_composing() {
+            self.autocomplete.clear();
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (cw, ch) = self.cell_metrics.get();
+        let (row, col) = self.last_cursor.get();
+        let x_offset = px(((col + range_utf16.start) as f32) * f32::from(cw));
+        let y_offset = px((row as f32) * f32::from(ch));
+        Some(Bounds::new(
+            point(
+                element_bounds.origin.x + x_offset,
+                element_bounds.origin.y + y_offset,
+            ),
+            size(cw.max(px(1.0)), ch.max(px(1.0))),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let text = self.ime.marked_text()?;
+        let bounds = self.bounds_cell.get();
+        let (cw, _) = self.cell_metrics.get();
+        let (_, col) = self.last_cursor.get();
+        let cursor_x = f32::from(bounds.origin.x) + (col as f32) * f32::from(cw);
+        let rel_cells = ((f32::from(point.x) - cursor_x) / f32::from(cw).max(1.0)).max(0.0);
+        Some((rel_cells.round() as usize).min(utf16_len(text)))
+    }
+}
+
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.engine.is_alt_screen()
             && (self.autocomplete.is_visible() || !self.prompt_tracker.is_empty())
         {
@@ -722,6 +1114,10 @@ impl Render for TerminalView {
 
         let engine = Arc::clone(&self.engine);
         let transport = Arc::clone(&self.transport);
+        let ime_entity = cx.entity().clone();
+        let ime_focus_handle = self.focus_handle.clone();
+        let ime_marked_text = self.ime.marked_text().map(str::to_owned);
+        let ime_composing = self.ime.is_composing();
         let palette = cx
             .try_global::<crate::theme::ActiveAppTheme>()
             .map(|active| active.palette.clone())
@@ -741,10 +1137,24 @@ impl Render for TerminalView {
         let cell_metrics = Rc::clone(&self.cell_metrics);
         let last_cursor = Rc::clone(&self.last_cursor);
         let last_size = Rc::clone(&self.last_size);
-        let ghost_text = self.autocomplete.ghost_text(
-            self.prompt_tracker.buffer(),
-            self.prompt_tracker.cursor_byte(),
-        );
+        let ghost_text = if ime_composing {
+            None
+        } else {
+            self.autocomplete.ghost_text(
+                self.prompt_tracker.buffer(),
+                self.prompt_tracker.cursor_byte(),
+            )
+        };
+
+        let cur_snap_pos = self.last_cursor.get();
+        if self.focus_handle.is_focused(window) {
+            if self.last_ime_cursor != Some(cur_snap_pos) {
+                self.last_ime_cursor = Some(cur_snap_pos);
+                window.invalidate_character_coordinates();
+            }
+        } else if self.last_ime_cursor.is_some() {
+            self.last_ime_cursor = None;
+        }
 
         // Copy theme colors upfront before attaching popup listeners.
         let theme = cx.theme();
@@ -755,7 +1165,7 @@ impl Render for TerminalView {
         let popup_accent = theme.accent;
         let popup_accent_fg = theme.accent_foreground;
 
-        let popup_el = if self.autocomplete.is_visible() {
+        let popup_el = if self.autocomplete.is_visible() && !ime_composing {
             let bounds = self.bounds_cell.get();
             let (cell_w, cell_h) = self.cell_metrics.get();
             let (cursor_row, cursor_col) = self.last_cursor.get();
@@ -978,6 +1388,12 @@ impl Render for TerminalView {
                             cell_height,
                         } = state;
 
+                        window.handle_input(
+                            &ime_focus_handle,
+                            ElementInputHandler::new(bounds, ime_entity.clone()),
+                            cx,
+                        );
+
                         window.paint_quad(fill(bounds, palette.background));
 
                         let cw = f32::from(cell_width);
@@ -1026,7 +1442,7 @@ impl Render for TerminalView {
 
                                 let has_decoration =
                                     cell.flags.has_any_underline() || cell.flags.is_strikethrough();
-                                if cell.c == ' ' && !has_decoration {
+                                if cell.c == ' ' && cell.zerowidth.is_none() && !has_decoration {
                                     continue;
                                 }
 
@@ -1052,7 +1468,13 @@ impl Render for TerminalView {
                                 }
 
                                 let shaped = cache.get_or_shape(
-                                    cell.c, cell_flags, fg, font_size, &base_font, window,
+                                    cell.c,
+                                    cell.zerowidth.as_deref(),
+                                    cell_flags,
+                                    fg,
+                                    font_size,
+                                    &base_font,
+                                    window,
                                 );
                                 let cell_x = bounds.origin.x + px((col_idx as f32) * cw);
                                 let align_width = if cell.flags.is_wide() {
@@ -1127,7 +1549,43 @@ impl Render for TerminalView {
                                 CursorShape::Hidden => {}
                             }
 
-                            if let Some(ghost) = ghost_text.as_deref()
+                            if let Some(preedit) = ime_marked_text.as_deref()
+                                && !preedit.is_empty()
+                            {
+                                let run = TextRun {
+                                    len: preedit.len(),
+                                    font: base_font.clone(),
+                                    color: palette.foreground,
+                                    background_color: None,
+                                    underline: Some(UnderlineStyle {
+                                        thickness: px(1.5),
+                                        color: Some(palette.cursor),
+                                        wavy: false,
+                                    }),
+                                    strikethrough: None,
+                                };
+                                let shaped = window.text_system().shape_line(
+                                    preedit.to_owned().into(),
+                                    font_size,
+                                    &[run],
+                                    None,
+                                );
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(cursor_x, cursor_y),
+                                        size(shaped.width.max(cursor_w), cell_height),
+                                    ),
+                                    palette.background,
+                                ));
+                                let _ = shaped.paint(
+                                    point(cursor_x, cursor_y),
+                                    cell_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else if let Some(ghost) = ghost_text.as_deref()
                                 && !snapshot.is_alt_screen()
                                 && snapshot.cursor.col < snapshot.cols
                             {
@@ -1210,5 +1668,97 @@ mod tests {
             all_text.contains("KAZETERM_UI_PIPELINE_OK"),
             "expected snapshot to contain PTY output, got: {all_text:?}"
         );
+    }
+
+    #[test]
+    fn ime_state_tracks_marked_utf16_and_commits_cjk() {
+        let mut ime = ImeState::default();
+        assert!(!ime.is_composing());
+        assert_eq!(ime.marked_range_utf16(), None);
+
+        // Surrogate pair + CJK composing string: "nihao😊" (5 BMP chars + 1 surrogate pair = 7 UTF-16 code units).
+        ime.set_marked("nihao😊", Some(0..5));
+        assert!(ime.is_composing());
+        assert_eq!(ime.marked_range_utf16(), Some(0..7));
+        assert_eq!(ime.selected_range_utf16().range, 0..5);
+        assert_eq!(
+            ime.text_for_range_utf16(5..7),
+            Some((5..7, "😊".to_owned()))
+        );
+
+        let committed = ime.commit("你好😊");
+        assert_eq!(committed, "你好😊");
+        assert!(!ime.is_composing());
+        assert_eq!(ime.marked_range_utf16(), None);
+        assert_eq!(ime.selected_range_utf16().range, 0..0);
+    }
+
+    #[test]
+    fn direct_text_keystroke_filters_control_and_navigation_keys() {
+        let plain = Keystroke::parse("a").expect("parse a");
+        let space = Keystroke::parse("space").expect("parse space");
+        let enter = Keystroke::parse("enter").expect("parse enter");
+        let ctrl_c = Keystroke::parse("ctrl-c").expect("parse ctrl-c");
+
+        assert!(is_direct_text_keystroke(&space));
+        assert!(!is_direct_text_keystroke(&enter));
+        assert!(!is_direct_text_keystroke(&ctrl_c));
+        // Synthetic Keystroke::parse("a") without platform key_char behaves cleanly.
+        let mut with_char = plain;
+        with_char.key_char = Some("a".to_owned());
+        assert!(is_direct_text_keystroke(&with_char));
+    }
+
+    #[test]
+    fn zerowidth_cluster_formats_combining_and_zwj_distinctly() {
+        assert_eq!(format_cell_cluster('e', None), "e");
+        assert_eq!(format_cell_cluster('e', Some(&['\u{0301}'])), "e\u{0301}");
+        assert_eq!(
+            format_cell_cluster('👨', Some(&['\u{200d}', '💻'])),
+            "👨\u{200d}💻"
+        );
+
+        let mut map = BoundedGlyphMap::new(3);
+        map.insert("hot-1", 1);
+        map.insert("hot-2", 2);
+        map.insert("hot-3", 3);
+        // Inserting 4th rotates hot -> cold and stays within 2 * half_cap (6).
+        map.insert("k-4", 4);
+        assert_eq!(map.get(&"hot-1"), Some(&1)); // promoted back to hot
+        map.insert("k-5", 5);
+        map.insert("k-6", 6);
+        map.insert("k-7", 7);
+        assert!(map.len() <= 6, "len exceeded 2*half_cap: {}", map.len());
+        assert_eq!(
+            map.get(&"hot-1"),
+            Some(&1),
+            "hot entry must survive rotation"
+        );
+    }
+
+    #[test]
+    fn terminal_user_activity_resets_vault_idle_lock_window() {
+        use core_types::SecretString;
+        use vault::{KdfParams, VaultStatus, VaultStore};
+
+        use crate::workspace::session_manager::VaultIdleLockMonitor;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            VaultStore::open_with_kdf(dir.path().join("vault.redb"), KdfParams::for_testing())
+                .expect("open vault");
+        store
+            .initialize(&SecretString::new("term-activity-pass"))
+            .expect("init vault");
+
+        let monitor = VaultIdleLockMonitor::with_clock(900, 1_000);
+        // Active typing at t=1_700 extends idle deadline from 1_900 to 2_600.
+        monitor.record_activity_at(1_700);
+        assert!(!monitor.check_and_lock_at(&store, 2_000));
+        assert_eq!(store.status().expect("status"), VaultStatus::Unlocked);
+
+        // Once 900s elapse without further terminal input, vault locks at t=2_600.
+        assert!(monitor.check_and_lock_at(&store, 2_600));
+        assert_eq!(store.status().expect("status"), VaultStatus::Locked);
     }
 }

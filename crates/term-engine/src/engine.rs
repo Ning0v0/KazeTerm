@@ -19,7 +19,7 @@ use parking_lot::{FairMutex, Mutex};
 use crate::{
     config::TerminalConfig,
     events::{EngineEventProxy, TerminalOutputEvent},
-    osc7::Osc7Tracker,
+    osc7::{Osc7Tracker, extract_cwd_from_prompt_line},
     osc133::{CommandBlock, CommandBlockIndex, Osc133Tracker},
     snapshot::{
         CellFlags, CursorShape, CursorState, SelectionBounds, SnapshotCell, TerminalColor,
@@ -235,6 +235,28 @@ impl TerminalEngine {
             }
         }
         self.mark_dirty();
+
+        // Fallback CWD heuristic when OSC 7 has never been seen on this session.
+        if !self.osc7.lock().has_osc7_dir() {
+            let prompt_row_text = {
+                let term = self.term.lock();
+                if term.mode().contains(TermMode::ALT_SCREEN) {
+                    None
+                } else {
+                    let cursor_line = term.grid().cursor.point.line;
+                    Some(extract_grid_row_text(&term, cursor_line))
+                }
+            };
+            if let Some(row_text) = prompt_row_text
+                && let Some(dir) = extract_cwd_from_prompt_line(&row_text)
+            {
+                let mut osc7 = self.osc7.lock();
+                if osc7.update_fallback_dir(&dir) {
+                    self.cwd_generation
+                        .store(osc7.generation(), Ordering::Release);
+                }
+            }
+        }
     }
 
     /// Resize the terminal viewport while preserving scrollback history.
@@ -938,6 +960,32 @@ fn extract_command_preview(
     parts.join(" ").trim().to_owned()
 }
 
+fn extract_grid_row_text(term: &Term<EngineEventProxy>, line: Line) -> String {
+    let cols = term.columns();
+    if cols == 0 {
+        return String::new();
+    }
+    let grid_row = &term.grid()[line];
+    let mut text = String::with_capacity(cols);
+    for col in 0..cols {
+        let cell = &grid_row[Column(col)];
+        if cell.flags.contains(AlacrittyCellFlags::WIDE_CHAR_SPACER)
+            || cell
+                .flags
+                .contains(AlacrittyCellFlags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        text.push(cell.c);
+        if let Some(zw) = cell.zerowidth() {
+            for &ch in zw {
+                text.push(ch);
+            }
+        }
+    }
+    text.trim_end().to_owned()
+}
+
 fn clamp_viewport_to_point(
     term: &Term<EngineEventProxy>,
     blocks: &[CommandBlock],
@@ -1308,5 +1356,32 @@ mod tests {
         let snap = engine.snapshot();
         assert_eq!(snap.line_text(0).as_deref(), Some("$ first-cmd"));
         assert_eq!(snap.line_text(1).as_deref(), Some("f1"));
+    }
+
+    #[test]
+    fn prompt_cwd_fallback_updates_working_dir_until_osc7_takes_precedence() {
+        let engine = make_engine(80, 10);
+        assert_eq!(engine.working_dir(), None);
+
+        engine.feed_bytes(b"ops@web-01:/var/www/app$ ");
+        assert_eq!(engine.working_dir().as_deref(), Some("/var/www/app"));
+        let gen_after_prompt = engine.cwd_generation();
+
+        // Resize and selection must not re-run or advance prompt fallback CWD state.
+        engine.resize(TerminalSize::new(100, 12));
+        engine.start_selection(0, 0, SelectionKind::Normal, CellSide::Left);
+        assert_eq!(engine.cwd_generation(), gen_after_prompt);
+
+        // Alt-screen prompts must not hijack working_dir.
+        engine.feed_bytes(b"\x1b[?1049hops@alt:/tmp/vim$ ");
+        assert_eq!(engine.working_dir().as_deref(), Some("/var/www/app"));
+        engine.feed_bytes(b"\x1b[?1049l");
+
+        // Authoritative OSC 7 overrides fallback and blocks later prompt-line overrides.
+        engine.feed_bytes(b"\x1b]7;file://web-01/srv/authoritative\x07\r\n");
+        assert_eq!(engine.working_dir().as_deref(), Some("/srv/authoritative"));
+
+        engine.feed_bytes(b"ops@web-01:/tmp/ignored$ ");
+        assert_eq!(engine.working_dir().as_deref(), Some("/srv/authoritative"));
     }
 }
