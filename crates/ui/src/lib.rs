@@ -35,6 +35,13 @@ pub use workspace::{
     rank_palette_entries,
     session_launcher::{LaunchError, SshLaunchPlan, default_vault_path, resolve_ssh_launch_plan},
     session_manager::{SessionManagerPanel, SessionTreeRow},
+    sftp_explorer::{
+        ActiveSftpContext, ActiveSftpSnapshot, SftpExplorerPanel, format_bytes, format_octal_mode,
+        format_speed, format_unix_timestamp, join_remote_path, normalize_remote_path,
+        parent_remote_path, toggle_permission_bit,
+    },
+    transfer_manager::{TransferJobSnapshot, TransferJobStatus, TransferManager},
+    transfer_queue::TransferQueuePanel,
 };
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).

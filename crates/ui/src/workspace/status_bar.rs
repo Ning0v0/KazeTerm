@@ -11,6 +11,7 @@ pub struct StatusBarSnapshot {
     pub scale_factor: f32,
     pub active_grid: Option<(usize, usize)>,
     pub terminal_count: usize,
+    pub active_transfers: usize,
     pub left_open: bool,
     pub right_open: bool,
     pub bottom_open: bool,
@@ -48,9 +49,19 @@ pub fn render_status_bar(snapshot: &StatusBarSnapshot, cx: &App) -> impl IntoEle
     } else {
         "tabs"
     };
+    let xfer_suffix = if snapshot.active_transfers > 0 {
+        format!("  •  {} xfer active", snapshot.active_transfers)
+    } else {
+        String::new()
+    };
     let telemetry = format!(
-        "{}  •  {:.2}x HiDPI  •  {}  •  {} {}",
-        snapshot.os_arch, snapshot.scale_factor, grid_label, snapshot.terminal_count, tabs_word
+        "{}  •  {:.2}x HiDPI  •  {}  •  {} {}{}",
+        snapshot.os_arch,
+        snapshot.scale_factor,
+        grid_label,
+        snapshot.terminal_count,
+        tabs_word,
+        xfer_suffix
     );
 
     div()

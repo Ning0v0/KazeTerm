@@ -5,8 +5,11 @@ pub mod layout;
 pub mod panels;
 pub mod session_launcher;
 pub mod session_manager;
+pub mod sftp_explorer;
 pub mod status_bar;
 pub mod titlebar;
+pub mod transfer_manager;
+pub mod transfer_queue;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,8 +41,10 @@ use self::layout::{
 use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels};
 use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
 use self::session_manager::{SessionManagerPanel, WorkspaceVaultHandle};
+use self::sftp_explorer::{ActiveSftpContext, WorkspaceSftpHandle};
 use self::status_bar::{StatusBarSnapshot, render_status_bar};
 use self::titlebar::{TitleBarState, render_workspace_titlebar};
+use self::transfer_manager::{TransferManager, WorkspaceTransferHandle};
 pub use crate::keybindings::{
     CloseActiveTab, CycleTabColor, CycleTheme, FocusSessionSearch, LockVault, NewLocalTab,
     OpenCommandPalette, OpenKeybindings, ResetLayout, SplitDown, SplitRight, ToggleBottomDock,
@@ -59,6 +64,8 @@ pub struct WorkspaceView {
     settings_store: AppSettingsStore,
     keybinding_store: KeybindingStore,
     vault: Result<Arc<VaultStore>, String>,
+    sftp_ctx: Arc<ActiveSftpContext>,
+    transfer_manager: Arc<TransferManager>,
     active_theme: ThemeId,
     palette: Option<Entity<CommandPaletteOverlay>>,
     _subscriptions: Vec<Subscription>,
@@ -94,10 +101,18 @@ impl WorkspaceView {
         let vault = VaultStore::open(default_vault_path())
             .map(Arc::new)
             .map_err(|err| format!("Failed to open session vault: {err}"));
+        let sftp_ctx = ActiveSftpContext::new();
+        let transfer_manager = TransferManager::with_default_runtime();
         let workspace_weak = cx.entity().downgrade();
         cx.set_global(WorkspaceVaultHandle {
             store: vault.clone(),
             workspace: workspace_weak,
+        });
+        cx.set_global(WorkspaceSftpHandle {
+            ctx: Arc::clone(&sftp_ctx),
+        });
+        cx.set_global(WorkspaceTransferHandle {
+            manager: Arc::clone(&transfer_manager),
         });
 
         register_workspace_panels(cx);
@@ -147,12 +162,15 @@ impl WorkspaceView {
             settings_store,
             keybinding_store,
             vault,
+            sftp_ctx,
+            transfer_manager,
             active_theme,
             palette: None,
             _subscriptions: vec![sub],
             save_task: None,
         };
         view.focus_active_terminal(window, cx);
+        view.sync_active_sftp(cx);
         view
     }
 
@@ -466,6 +484,20 @@ impl WorkspaceView {
         }
     }
 
+    fn sync_active_sftp(&self, cx: &App) {
+        let Some(panel) = self.active_terminal_entity(cx) else {
+            return;
+        };
+        let p = panel.read(cx);
+        if let Some(transport) = p.transport(cx) {
+            self.sftp_ctx
+                .set_active_session(p.session_id(), p.title_text().to_string(), transport);
+        } else {
+            self.sftp_ctx
+                .set_connecting_session(p.session_id(), p.title_text().to_string());
+        }
+    }
+
     /// Close the currently active terminal tab and move focus to the next remaining terminal.
     pub fn close_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active_panel) = self.active_terminal_entity(cx) else {
@@ -726,6 +758,7 @@ impl Render for WorkspaceView {
             scale_factor: window.scale_factor(),
             active_grid,
             terminal_count: terminals.len(),
+            active_transfers: self.transfer_manager.active_count(),
             left_open,
             right_open,
             bottom_open,

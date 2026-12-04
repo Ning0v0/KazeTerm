@@ -1,0 +1,1484 @@
+//! Live Left-dock SFTP Explorer panel and per-session [`ActiveSftpContext`] cache.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use core_types::{
+    FilePermissions, SessionId, SessionTransport, SftpClient, SftpEntry, SftpFileType,
+};
+use gpui_kit::{
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, Global, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    component::{
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        dock::{BasePanel, Panel, PanelEvent},
+        input::{Input, InputEvent, InputState},
+    },
+    div, px,
+};
+
+use crate::terminal_view::tokio_handle;
+use crate::workspace::layout::PANEL_SFTP;
+use crate::workspace::transfer_manager::{TransferManager, WorkspaceTransferHandle};
+
+const SFTP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Normalize a POSIX remote path (collapsing `//`, `.`, and `..` segments).
+pub fn normalize_remote_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ".".to_owned();
+    }
+    let is_abs = trimmed.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !stack.is_empty() && stack.last() != Some(&"..") {
+                    stack.pop();
+                } else if !is_abs {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if is_abs {
+        if stack.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else if stack.is_empty() {
+        ".".to_owned()
+    } else {
+        stack.join("/")
+    }
+}
+
+/// Join a POSIX base remote directory and child entry name cleanly.
+pub fn join_remote_path(dir: &str, name: &str) -> String {
+    let child = name.trim().trim_start_matches('/');
+    if child.is_empty() {
+        return normalize_remote_path(dir);
+    }
+    let base = normalize_remote_path(dir);
+    if base == "/" {
+        format!("/{child}")
+    } else if base == "." {
+        child.to_owned()
+    } else {
+        format!("{}/{child}", base.trim_end_matches('/'))
+    }
+}
+
+/// Compute the parent POSIX directory path for `path`.
+pub fn parent_remote_path(path: &str) -> String {
+    let norm = normalize_remote_path(path);
+    if norm == "/" || norm == "." {
+        return norm;
+    }
+    match norm.rsplit_once('/') {
+        Some(("", _)) => "/".to_owned(),
+        Some((parent, _)) => parent.to_owned(),
+        None => ".".to_owned(),
+    }
+}
+
+/// Format a byte size in human-readable binary units (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
+    } else {
+        format!("{:.2} GiB", b / GIB)
+    }
+}
+
+/// Format transfer throughput in human-readable binary units/sec.
+pub fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        "--".to_owned()
+    } else {
+        format!("{}/s", format_bytes(bytes_per_sec))
+    }
+}
+
+/// Format a UNIX epoch timestamp (seconds) as UTC `YYYY-MM-DD HH:MM`.
+pub fn format_unix_timestamp(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let rem_secs = epoch_secs % 86_400;
+    let hours = rem_secs / 3_600;
+    let minutes = (rem_secs % 3_600) / 60;
+
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}")
+}
+
+/// Toggle a single POSIX permission bit (e.g. `0o400`, `0o020`, `0o001`) on `perms`.
+pub const fn toggle_permission_bit(perms: FilePermissions, bit: u32) -> FilePermissions {
+    FilePermissions::from_mode(perms.mode() ^ (bit & 0o7777))
+}
+
+/// Format POSIX permissions as a 4-digit octal string (`0755`).
+pub fn format_octal_mode(perms: FilePermissions) -> String {
+    format!("{:04o}", perms.mode())
+}
+
+#[derive(Clone)]
+enum CachedSftpState {
+    Opening,
+    Ready(Arc<dyn SftpClient>),
+    Unsupported,
+    Error(String),
+}
+
+struct ActiveSftpInner {
+    active_session: Option<(SessionId, String)>,
+    connecting_sessions: HashMap<SessionId, String>,
+    cache: HashMap<SessionId, CachedSftpState>,
+}
+
+/// Snapshot representing what the active terminal tab supports over SFTP.
+#[derive(Clone)]
+pub enum ActiveSftpSnapshot {
+    NoSession,
+    ConnectingTerminal {
+        title: String,
+    },
+    LocalShell {
+        title: String,
+    },
+    OpeningSftp {
+        session_id: SessionId,
+        title: String,
+    },
+    Ready {
+        session_id: SessionId,
+        title: String,
+        client: Arc<dyn SftpClient>,
+    },
+    Error {
+        session_id: SessionId,
+        title: String,
+        message: String,
+    },
+}
+
+/// Shared cache mapping active terminal [`SessionId`]s to lazily opened multiplexed [`SftpClient`]s.
+pub struct ActiveSftpContext {
+    inner: Mutex<ActiveSftpInner>,
+    generation: AtomicU64,
+}
+
+/// GPUI Global hosting [`ActiveSftpContext`] across `WorkspaceView`, `TerminalPanel`, and `SftpExplorerPanel`.
+pub(crate) struct WorkspaceSftpHandle {
+    pub ctx: Arc<ActiveSftpContext>,
+}
+
+impl Global for WorkspaceSftpHandle {}
+
+impl ActiveSftpContext {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ActiveSftpInner {
+                active_session: None,
+                connecting_sessions: HashMap::new(),
+                cache: HashMap::new(),
+            }),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Record an active tab that is still establishing its SSH connection.
+    pub fn set_connecting_session(&self, session_id: SessionId, title: String) {
+        {
+            let mut guard = self.inner.lock().expect("active sftp lock");
+            guard.active_session = Some((session_id, title.clone()));
+            guard.connecting_sessions.insert(session_id, title);
+        }
+        self.bump_generation();
+    }
+
+    /// Activate `session_id` backed by `transport`, opening at most one multiplexed SFTP channel.
+    pub fn set_active_session(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        title: String,
+        transport: Arc<dyn SessionTransport>,
+    ) {
+        let should_open = {
+            let mut guard = self.inner.lock().expect("active sftp lock");
+            guard.active_session = Some((session_id, title));
+            guard.connecting_sessions.remove(&session_id);
+            if let std::collections::hash_map::Entry::Vacant(e) = guard.cache.entry(session_id) {
+                e.insert(CachedSftpState::Opening);
+                true
+            } else {
+                false
+            }
+        };
+        self.bump_generation();
+
+        if should_open {
+            self.spawn_open_sftp(session_id, transport);
+        }
+    }
+
+    /// Retry opening SFTP for `session_id` after an earlier channel/subsystem error.
+    pub fn retry_open(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        transport: Arc<dyn SessionTransport>,
+    ) {
+        {
+            let mut guard = self.inner.lock().expect("active sftp lock");
+            guard.cache.insert(session_id, CachedSftpState::Opening);
+        }
+        self.bump_generation();
+        self.spawn_open_sftp(session_id, transport);
+    }
+
+    /// Evict cached SFTP handles when a terminal tab closes.
+    pub fn evict_session(&self, session_id: SessionId) {
+        {
+            let mut guard = self.inner.lock().expect("active sftp lock");
+            guard.cache.remove(&session_id);
+            guard.connecting_sessions.remove(&session_id);
+            if guard
+                .active_session
+                .as_ref()
+                .is_some_and(|(id, _)| *id == session_id)
+            {
+                guard.active_session = None;
+            }
+        }
+        self.bump_generation();
+    }
+
+    pub fn active_snapshot(&self) -> ActiveSftpSnapshot {
+        let guard = self.inner.lock().expect("active sftp lock");
+        let Some((session_id, title)) = guard.active_session.clone() else {
+            return ActiveSftpSnapshot::NoSession;
+        };
+        match guard.cache.get(&session_id) {
+            Some(CachedSftpState::Opening) => ActiveSftpSnapshot::OpeningSftp { session_id, title },
+            Some(CachedSftpState::Ready(client)) => ActiveSftpSnapshot::Ready {
+                session_id,
+                title,
+                client: Arc::clone(client),
+            },
+            Some(CachedSftpState::Unsupported) => ActiveSftpSnapshot::LocalShell { title },
+            Some(CachedSftpState::Error(msg)) => ActiveSftpSnapshot::Error {
+                session_id,
+                title,
+                message: msg.clone(),
+            },
+            None => {
+                if guard.connecting_sessions.contains_key(&session_id) {
+                    ActiveSftpSnapshot::ConnectingTerminal { title }
+                } else {
+                    ActiveSftpSnapshot::NoSession
+                }
+            }
+        }
+    }
+
+    fn spawn_open_sftp(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        transport: Arc<dyn SessionTransport>,
+    ) {
+        let ctx = Arc::clone(self);
+        tokio_handle().spawn(async move {
+            let outcome = transport.open_sftp().await;
+            let new_state = match outcome {
+                Ok(Some(client)) => CachedSftpState::Ready(Arc::from(client)),
+                Ok(None) => CachedSftpState::Unsupported,
+                Err(err) => CachedSftpState::Error(err.to_string()),
+            };
+
+            let mut updated = false;
+            {
+                let mut guard = ctx.inner.lock().expect("active sftp lock");
+                if let std::collections::hash_map::Entry::Occupied(mut e) =
+                    guard.cache.entry(session_id)
+                {
+                    e.insert(new_state);
+                    updated = true;
+                }
+            }
+            if updated {
+                ctx.bump_generation();
+            }
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+enum InlineDrawer {
+    Mkdir {
+        input: Entity<InputState>,
+    },
+    Rename {
+        entry: SftpEntry,
+        input: Entity<InputState>,
+    },
+    ConfirmDelete {
+        entry: SftpEntry,
+    },
+    Chmod {
+        entry: SftpEntry,
+        perms: FilePermissions,
+    },
+}
+
+/// Live Left-dock SFTP file browser bound to the active SSH terminal session.
+pub struct SftpExplorerPanel {
+    focus_handle: FocusHandle,
+    sftp_ctx: Option<Arc<ActiveSftpContext>>,
+    transfer_mgr: Option<Arc<TransferManager>>,
+    last_seen_ctx_gen: u64,
+    loaded_session: Option<SessionId>,
+    session_paths: HashMap<SessionId, String>,
+    current_path: String,
+    path_input: Entity<InputState>,
+    entries: Vec<SftpEntry>,
+    selected_path: Option<String>,
+    loading: bool,
+    notice: Option<(NoticeKind, String)>,
+    drawer: Option<InlineDrawer>,
+    request_seq: u64,
+    _subscriptions: Vec<Subscription>,
+    _poll_task: Task<()>,
+}
+
+impl SftpExplorerPanel {
+    /// Construct the live SFTP Explorer sharing workspace SFTP & transfer globals.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sftp_ctx = cx
+            .try_global::<WorkspaceSftpHandle>()
+            .map(|h| Arc::clone(&h.ctx));
+        let transfer_mgr = cx
+            .try_global::<WorkspaceTransferHandle>()
+            .map(|h| Arc::clone(&h.manager));
+
+        let path_input = cx.new(|cx| InputState::new(window, cx).placeholder("/remote/path"));
+        let path_sub = cx.subscribe_in(&path_input, window, |this, _, event, _window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let target = this.path_input.read(cx).value().trim().to_owned();
+                if !target.is_empty() {
+                    this.navigate_to(normalize_remote_path(&target), false, cx);
+                }
+            }
+        });
+
+        let poll_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SFTP_POLL_INTERVAL).await;
+                let keep_going = cx.update(|window, cx| {
+                    let Some(panel) = this.upgrade() else {
+                        return false;
+                    };
+                    panel.update(cx, |panel, cx| {
+                        panel.sync_active_context(Some(window), cx);
+                    });
+                    true
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => break,
+                }
+            }
+        });
+
+        let mut panel = Self {
+            focus_handle: cx.focus_handle(),
+            sftp_ctx,
+            transfer_mgr,
+            last_seen_ctx_gen: u64::MAX,
+            loaded_session: None,
+            session_paths: HashMap::new(),
+            current_path: ".".to_owned(),
+            path_input,
+            entries: Vec::new(),
+            selected_path: None,
+            loading: false,
+            notice: None,
+            drawer: None,
+            request_seq: 0,
+            _subscriptions: vec![path_sub],
+            _poll_task: poll_task,
+        };
+        panel.sync_active_context(Some(window), cx);
+        panel
+    }
+
+    fn sync_active_context(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(ctx) = &self.sftp_ctx else {
+            return;
+        };
+        let current_gen = ctx.generation();
+        if current_gen == self.last_seen_ctx_gen {
+            return;
+        }
+        self.last_seen_ctx_gen = current_gen;
+
+        match ctx.active_snapshot() {
+            ActiveSftpSnapshot::Ready {
+                session_id, client, ..
+            } => {
+                if self.loaded_session != Some(session_id) {
+                    self.loaded_session = Some(session_id);
+                    self.selected_path = None;
+                    self.drawer = None;
+                    self.notice = None;
+                    if let Some(saved_path) = self.session_paths.get(&session_id).cloned() {
+                        self.current_path = saved_path.clone();
+                        if let Some(win) = window {
+                            self.path_input
+                                .update(cx, |s, cx| s.set_value(saved_path, win, cx));
+                        }
+                        self.fetch_directory(session_id, client, false, cx);
+                    } else {
+                        self.fetch_directory(session_id, client, true, cx);
+                    }
+                }
+            }
+            ActiveSftpSnapshot::NoSession
+            | ActiveSftpSnapshot::ConnectingTerminal { .. }
+            | ActiveSftpSnapshot::LocalShell { .. }
+            | ActiveSftpSnapshot::OpeningSftp { .. }
+            | ActiveSftpSnapshot::Error { .. } => {
+                self.loaded_session = None;
+                self.entries.clear();
+                self.selected_path = None;
+                self.drawer = None;
+                self.loading = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn active_ready_client(&self) -> Option<(SessionId, Arc<dyn SftpClient>)> {
+        let ctx = self.sftp_ctx.as_ref()?;
+        match ctx.active_snapshot() {
+            ActiveSftpSnapshot::Ready {
+                session_id, client, ..
+            } => Some((session_id, client)),
+            _ => None,
+        }
+    }
+
+    fn navigate_to(&mut self, path: String, resolve_home: bool, cx: &mut Context<Self>) {
+        let Some((session_id, client)) = self.active_ready_client() else {
+            return;
+        };
+        self.current_path = path.clone();
+        self.session_paths.insert(session_id, path);
+        self.selected_path = None;
+        self.drawer = None;
+        self.fetch_directory(session_id, client, resolve_home, cx);
+    }
+
+    fn fetch_directory(
+        &mut self,
+        session_id: SessionId,
+        client: Arc<dyn SftpClient>,
+        resolve_home: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        let seq = self.request_seq;
+        let requested_path = if resolve_home {
+            ".".to_owned()
+        } else {
+            self.current_path.clone()
+        };
+        self.loading = true;
+        self.notice = None;
+        cx.notify();
+
+        let join_handle = tokio_handle().spawn(async move {
+            let effective_path = if resolve_home {
+                client
+                    .canonicalize(".")
+                    .await
+                    .unwrap_or_else(|_| "/".to_owned())
+            } else {
+                requested_path
+            };
+            let list = client.list_dir(&effective_path).await?;
+            Ok::<_, core_types::TransportError>((effective_path, list))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = join_handle.await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.request_seq != seq || panel.loaded_session != Some(session_id) {
+                    return;
+                }
+                panel.loading = false;
+                match result {
+                    Ok(Ok((resolved_path, entries))) => {
+                        panel.current_path = resolved_path.clone();
+                        panel.session_paths.insert(session_id, resolved_path);
+                        panel.entries = entries;
+                        panel.notice = None;
+                    }
+                    Ok(Err(err)) => {
+                        panel.notice = Some((NoticeKind::Error, format!("SFTP error: {err}")));
+                    }
+                    Err(join_err) => {
+                        panel.notice =
+                            Some((NoticeKind::Error, format!("SFTP task error: {join_err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn selected_entry(&self) -> Option<&SftpEntry> {
+        let path = self.selected_path.as_deref()?;
+        self.entries.iter().find(|e| e.path == path)
+    }
+
+    fn enqueue_upload_paths(&mut self, local_paths: &[PathBuf], cx: &mut Context<Self>) {
+        let Some((session_id, client)) = self.active_ready_client() else {
+            self.notice = Some((
+                NoticeKind::Error,
+                "Switch to a connected SSH session before uploading.".to_owned(),
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(mgr) = self.transfer_mgr.as_ref() else {
+            return;
+        };
+        let policy = mgr.default_policy();
+        let mut count = 0usize;
+        for local_path in local_paths {
+            if local_path.is_dir() {
+                continue;
+            }
+            let Some(name) = local_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let remote_target = join_remote_path(&self.current_path, name);
+            mgr.enqueue_upload(
+                session_id,
+                Arc::clone(&client),
+                local_path.clone(),
+                remote_target,
+                policy,
+            );
+            count += 1;
+        }
+        if count > 0 {
+            self.notice = Some((
+                NoticeKind::Info,
+                format!("Queued {count} upload(s) in Transfers tab."),
+            ));
+        } else {
+            self.notice = Some((
+                NoticeKind::Error,
+                "No regular local files selected for upload.".to_owned(),
+            ));
+        }
+        cx.notify();
+    }
+
+    fn prompt_upload(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select local file(s) to upload via SFTP".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                panel.enqueue_upload_paths(&paths, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_download_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        if entry.file_type == SftpFileType::Directory {
+            self.notice = Some((
+                NoticeKind::Error,
+                "Directory download is not supported yet; select a file.".to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some((session_id, client)) = self.active_ready_client() else {
+            return;
+        };
+        let default_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(&entry.name));
+        let remote_path = entry.path;
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(local_path))) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                if let Some(mgr) = panel.transfer_mgr.as_ref() {
+                    let policy = mgr.default_policy();
+                    mgr.enqueue_download(session_id, client, remote_path, local_path, policy);
+                    panel.notice = Some((
+                        NoticeKind::Info,
+                        "Download queued in Transfers tab.".to_owned(),
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_mkdir_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("New directory name"));
+        let fh = input.read(cx).focus_handle(cx);
+        self.drawer = Some(InlineDrawer::Mkdir { input });
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn open_rename_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let current_name = entry.name.clone();
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("New name");
+            st.set_value(current_name, window, cx);
+            st
+        });
+        let fh = input.read(cx).focus_handle(cx);
+        self.drawer = Some(InlineDrawer::Rename { entry, input });
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn open_chmod_drawer(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let perms = entry
+            .permissions
+            .unwrap_or_else(|| FilePermissions::from_mode(0o644));
+        self.drawer = Some(InlineDrawer::Chmod { entry, perms });
+        cx.notify();
+    }
+
+    fn open_delete_drawer(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        self.drawer = Some(InlineDrawer::ConfirmDelete { entry });
+        cx.notify();
+    }
+
+    fn submit_drawer(&mut self, cx: &mut Context<Self>) {
+        let Some(drawer) = self.drawer.take() else {
+            return;
+        };
+        let Some((session_id, client)) = self.active_ready_client() else {
+            return;
+        };
+
+        let task_future = match drawer {
+            InlineDrawer::Mkdir { input } => {
+                let raw = input.read(cx).value().trim().to_owned();
+                if raw.is_empty() {
+                    self.notice = Some((NoticeKind::Error, "Folder name cannot be empty.".into()));
+                    cx.notify();
+                    return;
+                }
+                let target = if raw.starts_with('/') {
+                    normalize_remote_path(&raw)
+                } else {
+                    join_remote_path(&self.current_path, &raw)
+                };
+                tokio_handle().spawn(async move {
+                    client.mkdir(&target).await?;
+                    Ok::<_, core_types::TransportError>(format!("Created '{target}'."))
+                })
+            }
+            InlineDrawer::Rename { entry, input } => {
+                let raw = input.read(cx).value().trim().to_owned();
+                if raw.is_empty() {
+                    self.notice = Some((NoticeKind::Error, "New name cannot be empty.".into()));
+                    cx.notify();
+                    return;
+                }
+                let target = if raw.starts_with('/') {
+                    normalize_remote_path(&raw)
+                } else {
+                    join_remote_path(&parent_remote_path(&entry.path), &raw)
+                };
+                let from = entry.path;
+                tokio_handle().spawn(async move {
+                    client.rename(&from, &target).await?;
+                    Ok::<_, core_types::TransportError>(format!("Renamed to '{target}'."))
+                })
+            }
+            InlineDrawer::ConfirmDelete { entry } => {
+                let path = entry.path;
+                let is_dir = entry.file_type == SftpFileType::Directory;
+                tokio_handle().spawn(async move {
+                    if is_dir {
+                        client.remove_dir(&path).await?;
+                    } else {
+                        client.remove(&path).await?;
+                    }
+                    Ok::<_, core_types::TransportError>(format!("Removed '{path}'."))
+                })
+            }
+            InlineDrawer::Chmod { entry, perms } => {
+                let path = entry.path;
+                tokio_handle().spawn(async move {
+                    client.chmod(&path, perms).await?;
+                    Ok::<_, core_types::TransportError>(format!(
+                        "Updated permissions on '{path}' to {} ({}).",
+                        format_octal_mode(perms),
+                        perms.to_symbolic()
+                    ))
+                })
+            }
+        };
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task_future.await;
+            let _ = this.update(cx, |panel, cx| {
+                match outcome {
+                    Ok(Ok(msg)) => {
+                        panel.notice = Some((NoticeKind::Info, msg));
+                        if let Some((active_id, client)) = panel.active_ready_client()
+                            && active_id == session_id
+                        {
+                            panel.fetch_directory(active_id, client, false, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        panel.notice =
+                            Some((NoticeKind::Error, format!("SFTP operation failed: {err}")));
+                    }
+                    Err(join_err) => {
+                        panel.notice =
+                            Some((NoticeKind::Error, format!("Task failed: {join_err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_drawer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let drawer = self.drawer.as_ref()?;
+        let theme = cx.theme();
+        let border = theme.border;
+        let secondary = theme.secondary;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
+        match drawer {
+            InlineDrawer::Mkdir { input } => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .child(div().text_xs().text_color(fg).child("Create Directory"))
+                    .child(Input::new(input).xsmall())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("sftp-mkdir-ok")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Create")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.submit_drawer(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sftp-drawer-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.drawer = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ),
+            InlineDrawer::Rename { entry, input } => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(format!("Rename '{}'", entry.name)),
+                    )
+                    .child(Input::new(input).xsmall())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("sftp-rename-ok")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Rename")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.submit_drawer(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sftp-drawer-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.drawer = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ),
+            InlineDrawer::ConfirmDelete { entry } => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(format!("Delete '{}'?", entry.path)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("sftp-delete-ok")
+                                    .xsmall()
+                                    .danger()
+                                    .label("Delete")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.submit_drawer(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sftp-drawer-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.drawer = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ),
+            InlineDrawer::Chmod { entry, perms } => {
+                let perms_val = *perms;
+                let mode_readout = format!(
+                    "{} ({})",
+                    perms_val.to_symbolic(),
+                    format_octal_mode(perms_val)
+                );
+
+                let mut matrix = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .child(format!("chmod: {}", entry.name)),
+                            )
+                            .child(div().text_xs().text_color(muted).child(mode_readout)),
+                    );
+
+                for (row_idx, (role, bits)) in [
+                    ("Owner", [0o400u32, 0o200, 0o100]),
+                    ("Group", [0o040u32, 0o020, 0o010]),
+                    ("Other", [0o004u32, 0o002, 0o001]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(div().w(px(44.0)).text_xs().text_color(muted).child(role));
+
+                    for (col_idx, (label, bit)) in [("R", bits[0]), ("W", bits[1]), ("X", bits[2])]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let active = (perms_val.mode() & bit) != 0;
+                        let btn = Button::new(("chmod-bit", row_idx * 3 + col_idx))
+                            .xsmall()
+                            .label(label);
+                        let btn = if active { btn.primary() } else { btn.ghost() };
+                        row = row.child(btn.on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(InlineDrawer::Chmod { perms, .. }) = this.drawer.as_mut() {
+                                *perms = toggle_permission_bit(*perms, bit);
+                            }
+                            cx.notify();
+                        })));
+                    }
+                    matrix = matrix.child(row);
+                }
+
+                Some(
+                    matrix.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .pt(px(2.0))
+                            .child(
+                                Button::new("sftp-chmod-apply")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Apply")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.submit_drawer(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sftp-drawer-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.drawer = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+                )
+            }
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for SftpExplorerPanel {}
+
+impl Focusable for SftpExplorerPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for SftpExplorerPanel {
+    fn panel_name(&self) -> &'static str {
+        PANEL_SFTP
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for SftpExplorerPanel {
+    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
+        Some(SharedString::from("SFTP"))
+    }
+
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        "SFTP"
+    }
+
+    fn inner_padding(&self, _cx: &App) -> bool {
+        true
+    }
+}
+
+impl Render for SftpExplorerPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let accent = theme.accent;
+        let accent_fg = theme.accent_foreground;
+        let primary = theme.primary;
+        let danger = theme.danger;
+        let transparent = theme.transparent;
+
+        let snapshot = self
+            .sftp_ctx
+            .as_ref()
+            .map(|c| c.active_snapshot())
+            .unwrap_or(ActiveSftpSnapshot::NoSession);
+
+        match snapshot {
+            ActiveSftpSnapshot::NoSession => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_xs().text_color(fg).child("SFTP Explorer"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("No active terminal session selected."),
+                )
+                .into_any_element(),
+            ActiveSftpSnapshot::ConnectingTerminal { title } => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_xs().text_color(fg).child(title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Connecting SSH session... SFTP will open once ready."),
+                )
+                .into_any_element(),
+            ActiveSftpSnapshot::LocalShell { title } => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_xs().text_color(fg).child(title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Local shell active — switch to an SSH session to browse SFTP."),
+                )
+                .into_any_element(),
+            ActiveSftpSnapshot::OpeningSftp { title, .. } => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_xs().text_color(fg).child(title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Opening multiplexed SFTP channel over SSH..."),
+                )
+                .into_any_element(),
+            ActiveSftpSnapshot::Error { title, message, .. } => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_xs().text_color(fg).child(title))
+                .child(div().text_xs().text_color(danger).child(message))
+                .into_any_element(),
+            ActiveSftpSnapshot::Ready {
+                session_id,
+                title,
+                client,
+            } => {
+                // Keep path bar synced smoothly when navigating by click or home resolution
+                if self.path_input.read(cx).value().as_ref() != self.current_path.as_str()
+                    && !self.path_input.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let p = self.current_path.clone();
+                    self.path_input
+                        .update(cx, |s, cx| s.set_value(p, window, cx));
+                }
+
+                let has_selection = self.selected_entry().is_some();
+                let mut root = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(accent_fg).child(title))
+                            .child(div().text_xs().text_color(muted).child(if self.loading {
+                                "Loading..."
+                            } else {
+                                "Ready"
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("sftp-nav-up")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Up")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        let parent = parent_remote_path(&this.current_path);
+                                        this.navigate_to(parent, false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sftp-nav-home")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Home")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.navigate_to(".".to_owned(), true, cx);
+                                    })),
+                            )
+                            .child({
+                                let client_ref = Arc::clone(&client);
+                                Button::new("sftp-nav-refresh")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.fetch_directory(
+                                            session_id,
+                                            Arc::clone(&client_ref),
+                                            false,
+                                            cx,
+                                        );
+                                    }))
+                            }),
+                    )
+                    .child(Input::new(&self.path_input).xsmall())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("sftp-act-upload")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Upload")
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.prompt_upload(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sftp-act-mkdir")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("+ Dir")
+                                    .on_click(cx.listener(|this, _ev, win, cx| {
+                                        this.open_mkdir_drawer(win, cx);
+                                    })),
+                            )
+                            .when_visible(has_selection, cx),
+                    );
+
+                if let Some((kind, text)) = &self.notice {
+                    let color = match kind {
+                        NoticeKind::Info => fg,
+                        NoticeKind::Error => danger,
+                    };
+                    root = root.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .text_color(color)
+                            .child(text.clone()),
+                    );
+                }
+
+                if let Some(drawer_el) = self.render_drawer(cx) {
+                    root = root.child(drawer_el);
+                }
+
+                let mut list = div()
+                    .id("sftp-file-list-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(border)
+                    .p(px(4.0))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_2().border_color(primary)
+                    })
+                    .on_drop::<ExternalPaths>(cx.listener(
+                        |this, dropped: &ExternalPaths, _w, cx| {
+                            this.enqueue_upload_paths(dropped.paths(), cx);
+                        },
+                    ));
+
+                if self.entries.is_empty() && !self.loading {
+                    list = list.child(
+                        div()
+                            .p(px(8.0))
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Empty directory — drop local files here to upload."),
+                    );
+                } else {
+                    for (idx, entry) in self.entries.iter().enumerate() {
+                        let selected = self.selected_path.as_deref() == Some(entry.path.as_str());
+                        let type_badge = match entry.file_type {
+                            SftpFileType::Directory => "DIR",
+                            SftpFileType::File => "FILE",
+                            SftpFileType::Symlink => "LINK",
+                            SftpFileType::Other => "OTHER",
+                        };
+                        let meta_line = format!(
+                            "{}  |  {}  |  {}",
+                            if entry.file_type == SftpFileType::Directory {
+                                "--".to_owned()
+                            } else {
+                                format_bytes(entry.size)
+                            },
+                            entry
+                                .permissions
+                                .map(|p| format!("{} ({})", p.to_symbolic(), format_octal_mode(p)))
+                                .unwrap_or_else(|| "---------".to_owned()),
+                            entry
+                                .modified_unix
+                                .map(format_unix_timestamp)
+                                .unwrap_or_else(|| "--".to_owned()),
+                        );
+                        let row_path = entry.path.clone();
+                        let is_dir = entry.file_type == SftpFileType::Directory;
+
+                        list = list.child(
+                            div()
+                                .id(("sftp-entry-row", idx))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(if selected { accent } else { transparent })
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                    this.selected_path = Some(row_path.clone());
+                                    if is_dir && ev.click_count() >= 2 {
+                                        this.navigate_to(row_path.clone(), false, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div().text_xs().text_color(accent_fg).child(type_badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .child(entry.name.clone()),
+                                        ),
+                                )
+                                .child(div().text_xs().text_color(muted).child(meta_line)),
+                        );
+                    }
+                }
+
+                root.child(list).into_any_element()
+            }
+        }
+    }
+}
+
+trait SelectionActionRowExt {
+    fn when_visible(self, visible: bool, cx: &mut Context<SftpExplorerPanel>) -> Self;
+}
+
+impl SelectionActionRowExt for gpui_kit::Div {
+    fn when_visible(mut self, visible: bool, cx: &mut Context<SftpExplorerPanel>) -> Self {
+        if visible {
+            self = self
+                .child(
+                    Button::new("sftp-act-download")
+                        .xsmall()
+                        .secondary()
+                        .label("Download")
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.prompt_download_selected(cx);
+                        })),
+                )
+                .child(
+                    Button::new("sftp-act-rename")
+                        .xsmall()
+                        .ghost()
+                        .label("Rename")
+                        .on_click(cx.listener(|this, _ev, win, cx| {
+                            this.open_rename_drawer(win, cx);
+                        })),
+                )
+                .child(
+                    Button::new("sftp-act-chmod")
+                        .xsmall()
+                        .ghost()
+                        .label("Chmod")
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.open_chmod_drawer(cx);
+                        })),
+                )
+                .child(
+                    Button::new("sftp-act-delete")
+                        .xsmall()
+                        .ghost()
+                        .label("Del")
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.open_delete_drawer(cx);
+                        })),
+                );
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_path_helpers_normalize_join_and_resolve_parent() {
+        assert_eq!(normalize_remote_path(""), ".");
+        assert_eq!(normalize_remote_path("/var//log/../www/"), "/var/www");
+        assert_eq!(normalize_remote_path("///"), "/");
+        assert_eq!(join_remote_path("/", "etc"), "/etc");
+        assert_eq!(join_remote_path("/home/alice/", ".ssh"), "/home/alice/.ssh");
+        assert_eq!(parent_remote_path("/home/alice"), "/home");
+        assert_eq!(parent_remote_path("/home"), "/");
+        assert_eq!(parent_remote_path("/"), "/");
+    }
+
+    #[test]
+    fn formatting_and_chmod_bit_toggling_helpers_work_accurately() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_speed(0), "--");
+        assert_eq!(format_speed(1024 * 1024), "1.0 MiB/s");
+        assert_eq!(format_unix_timestamp(0), "1970-01-01 00:00");
+        assert_eq!(format_unix_timestamp(1_700_000_000), "2023-11-14 22:13");
+
+        let base = FilePermissions::from_mode(0o644);
+        assert_eq!(base.to_symbolic(), "rw-r--r--");
+        assert_eq!(format_octal_mode(base), "0644");
+
+        let with_exec = toggle_permission_bit(base, 0o111);
+        assert_eq!(with_exec.to_symbolic(), "rwxr-xr-x");
+        assert_eq!(format_octal_mode(with_exec), "0755");
+    }
+}

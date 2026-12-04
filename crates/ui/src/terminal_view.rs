@@ -301,6 +301,10 @@ impl TerminalView {
         &self.engine
     }
 
+    pub fn transport(&self) -> Arc<dyn SessionTransport> {
+        Arc::clone(&self.transport)
+    }
+
     /// Update the fallback terminal palette and schedule a repaint.
     pub fn set_palette(&mut self, palette: TerminalPalette, cx: &mut Context<Self>) {
         self.palette = palette;

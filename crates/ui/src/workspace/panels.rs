@@ -27,6 +27,8 @@ use crate::workspace::layout::{
     PANEL_TRANSFERS,
 };
 use crate::workspace::session_manager::SessionManagerPanel;
+use crate::workspace::sftp_explorer::{SftpExplorerPanel, WorkspaceSftpHandle};
+use crate::workspace::transfer_queue::TransferQueuePanel;
 
 /// Blue tab accent complementing [`TabColor::PROD_RED`], [`TabColor::STAGING_YELLOW`],
 /// and [`TabColor::DEV_GREEN`].
@@ -223,11 +225,16 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
-        let view = cx.new(|cx| TerminalView::new(engine, transport, events, cx));
+        let view = cx.new(|cx| TerminalView::new(engine, Arc::clone(&transport), events, cx));
         let fh = view.read(cx).focus_handle().clone();
         self.content = TerminalPanelContent::Live(view);
         if self.is_active {
             window.focus(&fh, cx);
+            if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+                handle
+                    .ctx
+                    .set_active_session(self.session_id, self.title.to_string(), transport);
+            }
         }
         cx.notify();
     }
@@ -284,6 +291,14 @@ impl TerminalPanel {
             TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
         }
     }
+
+    /// Return the underlying [`SessionTransport`] if this tab has finished connecting.
+    pub fn transport(&self, cx: &App) -> Option<Arc<dyn SessionTransport>> {
+        match &self.content {
+            TerminalPanelContent::Live(view) => Some(view.read(cx).transport()),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
+    }
 }
 
 impl EventEmitter<PanelEvent> for TerminalPanel {}
@@ -314,15 +329,38 @@ impl BasePanel for TerminalPanel {
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_active = active;
-        if active && let TerminalPanelContent::Live(view) = &self.content {
-            let fh = view.read(cx).focus_handle().clone();
-            window.focus(&fh, cx);
+        if active {
+            match &self.content {
+                TerminalPanelContent::Live(view) => {
+                    let fh = view.read(cx).focus_handle().clone();
+                    let transport = view.read(cx).transport();
+                    window.focus(&fh, cx);
+                    if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+                        handle.ctx.set_active_session(
+                            self.session_id,
+                            self.title.to_string(),
+                            transport,
+                        );
+                    }
+                }
+                TerminalPanelContent::Connecting(_) => {
+                    if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+                        handle
+                            .ctx
+                            .set_connecting_session(self.session_id, self.title.to_string());
+                    }
+                }
+                TerminalPanelContent::Error(_) => {}
+            }
         }
         cx.notify();
     }
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.closed = true;
+        if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+            handle.ctx.evict_session(self.session_id);
+        }
         if let TerminalPanelContent::Live(view) = &self.content {
             view.read(cx).close_transport();
         }
@@ -492,14 +530,6 @@ macro_rules! define_placeholder_panel {
 }
 
 define_placeholder_panel!(
-    SftpExplorerPanel,
-    PANEL_SFTP,
-    "SFTP",
-    "Multiplexed SFTP Explorer (M4)",
-    "Remote filesystem browser synchronized with active SSH sessions via OSC 7."
-);
-
-define_placeholder_panel!(
     OutlinePanel,
     PANEL_OUTLINE,
     "Outline",
@@ -521,14 +551,6 @@ define_placeholder_panel!(
     "Sender",
     "Multi-Line Command Sender (M5)",
     "Compose multi-line commands targeting Current Tab, Tab Group, or Broadcast All."
-);
-
-define_placeholder_panel!(
-    TransferQueuePanel,
-    PANEL_TRANSFERS,
-    "Transfers",
-    "SFTP Transfer Queue (M4)",
-    "Concurrent upload/download progress, speed metrics, and conflict policies."
 );
 
 fn render_placeholder_body(
@@ -575,8 +597,8 @@ pub fn register_workspace_panels(cx: &mut App) {
     register_panel(cx, PANEL_SESSIONS, |_ctx, window, cx| {
         panel_handle(cx.new(|cx| SessionManagerPanel::new(window, cx)))
     });
-    register_panel(cx, PANEL_SFTP, |_ctx, _window, cx| {
-        panel_handle(cx.new(SftpExplorerPanel::new))
+    register_panel(cx, PANEL_SFTP, |_ctx, window, cx| {
+        panel_handle(cx.new(|cx| SftpExplorerPanel::new(window, cx)))
     });
     register_panel(cx, PANEL_OUTLINE, |_ctx, _window, cx| {
         panel_handle(cx.new(OutlinePanel::new))
