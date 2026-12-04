@@ -15,6 +15,8 @@ pub enum TransportError {
     Closed,
     #[error("operation timed out")]
     Timeout,
+    #[error("operation cancelled")]
+    Cancelled,
     #[error("operation not supported: {0}")]
     Unsupported(&'static str),
     #[error("remote command failed (exit code {exit_code:?}): {message}")]

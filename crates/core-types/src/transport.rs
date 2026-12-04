@@ -70,14 +70,47 @@ pub struct SftpEntry {
     pub gid: Option<u32>,
 }
 
+/// Conflict handling policy for file transfers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferOverwritePolicy {
+    #[default]
+    Overwrite,
+    Skip,
+    Resume,
+}
+
+/// Direction of an SFTP file transfer task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
 /// Progress snapshot used by the M4 Transfer Queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TransferProgress {
     pub transferred_bytes: u64,
     pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub speed_bytes_per_sec: u64,
 }
 
 impl TransferProgress {
+    /// Construct a [`TransferProgress`] sample with throughput rate in bytes/sec.
+    pub const fn new(
+        transferred_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bytes_per_sec: u64,
+    ) -> Self {
+        Self {
+            transferred_bytes,
+            total_bytes,
+            speed_bytes_per_sec,
+        }
+    }
+
     /// Completion ratio in `0.0..=1.0`, or `None` when total size is unknown.
     pub fn fraction(&self) -> Option<f64> {
         let total = self.total_bytes?;
@@ -107,10 +140,21 @@ pub trait SessionTransport: Send + Sync {
 pub trait SftpClient: Send + Sync {
     async fn list_dir(&self, path: &str) -> TransportResult<Vec<SftpEntry>>;
     async fn stat(&self, path: &str) -> TransportResult<SftpEntry>;
+    async fn canonicalize(&self, path: &str) -> TransportResult<String>;
     async fn read_file(&self, path: &str) -> TransportResult<Bytes>;
     async fn write_file(&self, path: &str, data: Bytes) -> TransportResult<()>;
+    async fn read_chunk(&self, path: &str, offset: u64, len: usize) -> TransportResult<Bytes>;
+    async fn write_chunk(
+        &self,
+        path: &str,
+        offset: u64,
+        data: Bytes,
+        create_if_missing: bool,
+        truncate: bool,
+    ) -> TransportResult<()>;
     async fn mkdir(&self, path: &str) -> TransportResult<()>;
     async fn remove(&self, path: &str) -> TransportResult<()>;
+    async fn remove_dir(&self, path: &str) -> TransportResult<()>;
     async fn rename(&self, from: &str, to: &str) -> TransportResult<()>;
     async fn chmod(&self, path: &str, permissions: FilePermissions) -> TransportResult<()>;
 }
@@ -150,6 +194,10 @@ mod tests {
             Err(TransportError::Unsupported("null sftp"))
         }
 
+        async fn canonicalize(&self, _path: &str) -> TransportResult<String> {
+            Err(TransportError::Unsupported("null sftp"))
+        }
+
         async fn read_file(&self, _path: &str) -> TransportResult<Bytes> {
             Err(TransportError::Unsupported("null sftp"))
         }
@@ -158,11 +206,35 @@ mod tests {
             Err(TransportError::Unsupported("null sftp"))
         }
 
+        async fn read_chunk(
+            &self,
+            _path: &str,
+            _offset: u64,
+            _len: usize,
+        ) -> TransportResult<Bytes> {
+            Err(TransportError::Unsupported("null sftp"))
+        }
+
+        async fn write_chunk(
+            &self,
+            _path: &str,
+            _offset: u64,
+            _data: Bytes,
+            _create_if_missing: bool,
+            _truncate: bool,
+        ) -> TransportResult<()> {
+            Err(TransportError::Unsupported("null sftp"))
+        }
+
         async fn mkdir(&self, _path: &str) -> TransportResult<()> {
             Err(TransportError::Unsupported("null sftp"))
         }
 
         async fn remove(&self, _path: &str) -> TransportResult<()> {
+            Err(TransportError::Unsupported("null sftp"))
+        }
+
+        async fn remove_dir(&self, _path: &str) -> TransportResult<()> {
             Err(TransportError::Unsupported("null sftp"))
         }
 
@@ -225,36 +297,14 @@ mod tests {
 
     #[test]
     fn transfer_progress_fraction() {
+        assert_eq!(TransferProgress::new(50, None, 1024).fraction(), None);
         assert_eq!(
-            TransferProgress {
-                transferred_bytes: 50,
-                total_bytes: None,
-            }
-            .fraction(),
-            None
-        );
-        assert_eq!(
-            TransferProgress {
-                transferred_bytes: 50,
-                total_bytes: Some(200),
-            }
-            .fraction(),
+            TransferProgress::new(50, Some(200), 1024).fraction(),
             Some(0.25)
         );
+        assert_eq!(TransferProgress::new(0, Some(0), 0).fraction(), Some(1.0));
         assert_eq!(
-            TransferProgress {
-                transferred_bytes: 0,
-                total_bytes: Some(0),
-            }
-            .fraction(),
-            Some(1.0)
-        );
-        assert_eq!(
-            TransferProgress {
-                transferred_bytes: 300,
-                total_bytes: Some(200),
-            }
-            .fraction(),
+            TransferProgress::new(300, Some(200), 0).fraction(),
             Some(1.0)
         );
     }

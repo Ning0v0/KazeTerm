@@ -16,7 +16,8 @@ pub use session::{
     TabColor, TerminalSize, new_session_id,
 };
 pub use transport::{
-    FilePermissions, SessionTransport, SftpClient, SftpEntry, SftpFileType, TransferProgress,
+    FilePermissions, SessionTransport, SftpClient, SftpEntry, SftpFileType, TransferDirection,
+    TransferOverwritePolicy, TransferProgress,
 };
 
 /// Re-exported so implementors use the exact macro / byte-buffer versions of this contract.

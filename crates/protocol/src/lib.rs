@@ -3,11 +3,16 @@
 pub mod forward;
 pub mod jump;
 pub mod local_pty;
+pub mod sftp;
 pub mod ssh;
 
 pub use forward::{PortForwardHandle, PortForwardManager};
 pub use jump::{JumpHopConfig, ProxyJumpChain};
 pub use local_pty::{LocalPtyConfig, LocalPtyTransport, SessionEventReceiver};
+pub use sftp::{
+    RusshSftpClient, TransferOptions, TransferSummary, download_file_with_progress,
+    upload_file_with_progress,
+};
 pub use ssh::{
     HostKeyInfo, HostKeyPolicy, HostKeyVerifier, ReconnectPolicy, SshAuthCredentials,
     SshByteStream, SshConfig, SshTransport, StreamFactory,

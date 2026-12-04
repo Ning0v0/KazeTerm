@@ -32,6 +32,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::forward::{PortForwardManager, RemoteForwardRegistry};
 use crate::jump::JumpChainGuard;
 use crate::local_pty::SessionEventReceiver;
+use crate::sftp::RusshSftpClient;
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 const EXEC_ONESHOT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -1244,10 +1245,18 @@ impl SessionTransport for SshTransport {
     }
 
     async fn open_sftp(&self) -> TransportResult<Option<Box<dyn SftpClient>>> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(TransportError::Closed);
-        }
-        Ok(None)
+        let handle = self.active_handle().await?;
+        let channel = handle.channel_open_session().await.map_err(|err| {
+            TransportError::Sftp(format!("failed to open SFTP session channel: {err}"))
+        })?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|err| {
+                TransportError::Sftp(format!("failed to start SFTP subsystem: {err}"))
+            })?;
+        let client = RusshSftpClient::from_stream(channel.into_stream()).await?;
+        Ok(Some(Box::new(client)))
     }
 
     async fn exec_oneshot(&self, cmd: &str) -> TransportResult<String> {
@@ -1715,7 +1724,10 @@ mod tests {
             }
         ));
 
-        assert!(transport.open_sftp().await.expect("open_sftp").is_none());
+        assert!(matches!(
+            transport.open_sftp().await,
+            Err(TransportError::Sftp(_))
+        ));
 
         transport.close().await.expect("first close");
         transport.close().await.expect("idempotent second close");
