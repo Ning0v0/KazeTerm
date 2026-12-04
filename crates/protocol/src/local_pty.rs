@@ -169,7 +169,7 @@ fn to_pty_size(size: TerminalSize) -> PtySize {
 
 /// Local PTY session implementing [`SessionTransport`] over `portable-pty`.
 pub struct LocalPtyTransport {
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     input_tx: Mutex<Option<mpsc::Sender<Bytes>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     closed: Arc<AtomicBool>,
@@ -207,6 +207,8 @@ impl LocalPtyTransport {
         drop(pair.slave);
 
         let killer = child.clone_killer();
+        let mut writer_spawn_killer = child.clone_killer();
+        let mut reader_spawn_killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().map_err(|err| {
             let _ = child.kill();
             let _ = child.wait();
@@ -217,6 +219,18 @@ impl LocalPtyTransport {
             let _ = child.wait();
             TransportError::Connection(format!("failed to take PTY writer: {err}"))
         })?;
+
+        // Keep the pseudoconsole alive in a shared slot so the Windows waiter can
+        // drop it once the child exits and unblock the reader with EOF.
+        let master_slot = Arc::new(Mutex::new(Some(pair.master)));
+        #[cfg(unix)]
+        let reader_child = Some(child);
+        #[cfg(windows)]
+        let mut reader_child = Some(child);
+        #[cfg(windows)]
+        let exit_reason = Arc::new(Mutex::new(None::<String>));
+        #[cfg(windows)]
+        let waiter_child = reader_child.take();
 
         let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(EVENT_CHANNEL_CAPACITY);
         let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(INPUT_CHANNEL_CAPACITY);
@@ -233,10 +247,50 @@ impl LocalPtyTransport {
                 }
             })
             .map_err(|err| {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = writer_spawn_killer.kill();
                 TransportError::Io(err)
             })?;
+
+        #[cfg(windows)]
+        {
+            let waiter_master = Arc::clone(&master_slot);
+            let waiter_reason = Arc::clone(&exit_reason);
+            let waiter_closed = Arc::clone(&closed);
+            let mut waiter_child = waiter_child.expect("Windows waiter requires a child process");
+            let mut waiter_spawn_killer = waiter_child.clone_killer();
+            thread::Builder::new()
+                .name("kazeterm-pty-waiter".to_owned())
+                .spawn(move || {
+                    let reason = match waiter_child.wait() {
+                        Ok(status) => {
+                            if waiter_closed.load(Ordering::Acquire) {
+                                "closed by client".to_owned()
+                            } else if status.success() {
+                                "process exited normally".to_owned()
+                            } else if let Some(signal) = status.signal() {
+                                format!("process terminated by signal {signal}")
+                            } else {
+                                format!("process exited with status {}", status.exit_code())
+                            }
+                        }
+                        Err(err) => format!("failed to wait on child process: {err}"),
+                    };
+                    *waiter_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+
+                    // ConPTY keeps the output pipe open after the child exits. Dropping
+                    // the pseudoconsole closes it so the reader observes EOF and emits
+                    // `Disconnected` instead of blocking forever.
+                    let master = waiter_master
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    drop(master);
+                })
+                .map_err(|err| {
+                    let _ = waiter_spawn_killer.kill();
+                    TransportError::Io(err)
+                })?;
+        }
 
         thread::Builder::new()
             .name("kazeterm-pty-reader".to_owned())
@@ -245,8 +299,10 @@ impl LocalPtyTransport {
                     .blocking_send(SessionEvent::StateChanged(ConnectionState::Connected))
                     .is_err()
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Some(mut child) = reader_child {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return;
                 }
 
@@ -269,42 +325,71 @@ impl LocalPtyTransport {
                     }
                 }
 
-                if reader_closed.load(Ordering::Acquire) {
-                    let _ = child.kill();
-                }
+                #[cfg(unix)]
+                let reason = {
+                    let Some(mut child) = reader_child else {
+                        return;
+                    };
+                    if reader_closed.load(Ordering::Acquire) {
+                        let _ = child.kill();
+                    }
 
-                let reason = match child.wait() {
-                    Ok(status) => {
-                        if reader_closed.load(Ordering::Acquire) {
-                            "closed by client".to_owned()
-                        } else if status.success() {
-                            "process exited normally".to_owned()
-                        } else if let Some(signal) = status.signal() {
-                            format!("process terminated by signal {signal}")
-                        } else {
-                            format!("process exited with status {}", status.exit_code())
+                    match child.wait() {
+                        Ok(status) => {
+                            if reader_closed.load(Ordering::Acquire) {
+                                "closed by client".to_owned()
+                            } else if status.success() {
+                                "process exited normally".to_owned()
+                            } else if let Some(signal) = status.signal() {
+                                format!("process terminated by signal {signal}")
+                            } else {
+                                format!("process exited with status {}", status.exit_code())
+                            }
+                        }
+                        Err(wait_err) => {
+                            if reader_closed.load(Ordering::Acquire) {
+                                "closed by client".to_owned()
+                            } else if let Some(err) = read_error {
+                                format!("PTY read error: {err}")
+                            } else {
+                                format!("failed to wait on child process: {wait_err}")
+                            }
                         }
                     }
-                    Err(wait_err) => {
-                        if reader_closed.load(Ordering::Acquire) {
-                            "closed by client".to_owned()
-                        } else if let Some(err) = read_error {
-                            format!("PTY read error: {err}")
-                        } else {
-                            format!("failed to wait on child process: {wait_err}")
-                        }
-                    }
+                };
+
+                #[cfg(windows)]
+                let reason = {
+                    // The Windows waiter owns the child; the reader only drains output
+                    // until the pseudoconsole closes and then reports the recorded reason.
+                    let _ = &reader_child;
+                    exit_reason
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| {
+                            if reader_closed.load(Ordering::Acquire) {
+                                "closed by client".to_owned()
+                            } else if let Some(err) = read_error {
+                                format!("PTY read error: {err}")
+                            } else {
+                                "local PTY process exited".to_owned()
+                            }
+                        })
                 };
 
                 let _ = event_tx.blocking_send(SessionEvent::StateChanged(
                     ConnectionState::Disconnected { reason },
                 ));
             })
-            .map_err(TransportError::Io)?;
+            .map_err(|err| {
+                let _ = reader_spawn_killer.kill();
+                TransportError::Io(err)
+            })?;
 
         Ok((
             Self {
-                master: Mutex::new(Some(pair.master)),
+                master: master_slot,
                 input_tx: Mutex::new(Some(input_tx)),
                 killer: Mutex::new(Some(killer)),
                 closed,
