@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M2 in progress (Task 1 complete: encrypted `redb` vault with Argon2id + AES-256-GCM)
+* **Current Stage**: M2 in progress (Tasks 1–2 complete: encrypted `redb` vault, session tree CRUD & OpenSSH importer)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -22,7 +22,7 @@
 ## M2: Pure-Rust SSH2, Multiplexing, ProxyJump & Encrypted Vault
 
 * [x] Implement `redb` storage and `argon2` + `aes-gcm` encryption in `crates/vault`, supporting master password initialization, verification, rotation, and secure key/password access (with `zeroize` throughout).
-* [ ] Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer.
+* [x] Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer.
 * [ ] Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.
 * [ ] Implement single `russh::client::Handle` channel multiplexing, multi-hop jump hosts (`direct-tcpip` ProxyJump), and Local / Remote / Dynamic SOCKS5 port forwarding.
 * [ ] Build an in-memory mock SSH server using `russh::server` in the test suite for end-to-end integration tests.
@@ -199,3 +199,16 @@
     * `open(path)`, `open_with_kdf(path, kdf)` (pre-creates new Unix files with `0o600` permissions before `redb::Database::create`), `status()`, `initialize(&SecretString)`, `unlock(&SecretString)`, `lock()`, `change_master_password(&current, &new)` (atomic header re-wrap), `put_secret(id, &SecretString)`, `get_secret(id)`, `delete_secret(id)`, `list_secret_ids()`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`44` non-ignored tests passed across workspace, including `5` in `vault` covering lifecycle/lock/unlock/`0o600`/`Debug` redaction, persistence across drop & reopen, master password rotation, and ciphertext/nonce/cross-entry-AAD tamper detection; `1` explicit `#[ignore]` 100 MiB test), and `bash scripts/ci/pure-rust-policy.sh`.
 * Next task: M2 Task 2 — Implement session tree CRUD structures and an OpenSSH `~/.ssh/config` parser/importer in `crates/vault`.
+
+### 2026-12-04 — M2 Task 2: Session Tree CRUD & OpenSSH Config Importer (`crates/vault`)
+* `core-types` extension (`crates/core-types/src/session.rs`): added backwards-compatible `#[serde(default)]` metadata fields `forward_agent: bool` and `keepalive_interval_secs: Option<u32>` to `SessionProfile` (defaulting to `false` / `None`).
+* Storage & Layer 1 isolation: added `vault_sessions` (`&[u8; 16] -> &[u8]`) and `vault_folders` (`&str -> &[u8]`) tables inside `redb::Database` with zero new external dependencies. `vault_sessions` stores solely non-secret `SessionProfile` JSON; plaintext credentials remain isolated in `vault_secrets` keyed by `SessionId`.
+* Session & folder CRUD (`crates/vault/src/sessions.rs`, re-exported from `crates/vault/src/lib.rs`):
+  * Path helpers: `parse_folder_path()`, `format_folder_path()`.
+  * Tree types: `FolderNode { name, path, folders, sessions }` and `SessionTree { folders, root_sessions }`.
+  * `VaultStore` methods: `upsert_session`, `get_session`, `delete_session`, `list_sessions`, `move_session`, `clone_session` (assigns fresh `SessionId`, never copies secrets), `create_folder`, `list_folders`, atomic `rename_folder` (updates nested folders and session paths), `delete_folder(path, recursive)` (rejects non-empty folder when `recursive = false`), `build_session_tree`, and `search_sessions(query, tag)` (case-insensitive substring match across name/host/username/folder/tags + optional exact tag filter).
+* OpenSSH config parser & importer (`crates/vault/src/openssh_import.rs`):
+  * Pure parser `parse_openssh_config(input, target_folder) -> OpenSshParseResult` plus `VaultStore::import_openssh_config` and `VaultStore::import_openssh_config_file` returning `ImportReport`.
+  * Handles `#` comments, blank lines, quoted args, `Keyword Value` & `Keyword=Value` syntax, `~` home expansion on `IdentityFile`, multi-alias `Host`, OpenSSH "first match wins" wildcard (`*`/`?`/`!`) inheritance without creating wildcard sessions, `ProxyJump` multi-hop chains resolved to `jump_hosts: Vec<SessionId>` across both the config and existing vault sessions, `LocalForward`/`RemoteForward`/`DynamicForward`, `ForwardAgent`, `ServerAliveInterval`, and non-fatal `warnings` / `skipped_patterns`.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo check --workspace` (zero warnings), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`51` non-ignored tests passed across workspace, including `12` in `vault`: `7` new tests covering session/folder CRUD, persistence across drop & reopen, recursive rename/delete, search/tag filtering, OpenSSH first-match-wins + forwards, multi-hop `ProxyJump`, and file import; `1` explicit `#[ignore]` 100 MiB test), `bash scripts/ci/pure-rust-policy.sh`, and `VAULT ISOLATION CLEAN`.
+* Next task: M2 Task 3 — Implement `SshTransport` (using `russh`) in `crates/protocol`: password auth, Ed25519/RSA/ECDSA private keys, SSH Agent Forwarding, KeepAlive, and automatic reconnect.

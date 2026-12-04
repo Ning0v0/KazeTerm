@@ -1,9 +1,13 @@
 //! [Layer 1] Depends on core-types: redb + argon2 + aes-gcm encrypted vault, session tree CRUD, external importers.
 
 pub mod crypto;
+pub mod openssh_import;
+pub mod sessions;
 pub mod store;
 
 pub use crypto::KdfParams;
+pub use openssh_import::{ImportReport, OpenSshParseResult, parse_openssh_config};
+pub use sessions::{FolderNode, SessionTree, format_folder_path, parse_folder_path};
 pub use store::{VaultStatus, VaultStore};
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).

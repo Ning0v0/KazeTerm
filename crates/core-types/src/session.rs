@@ -151,6 +151,12 @@ pub struct SessionProfile {
     pub jump_hosts: Vec<SessionId>,
     #[serde(default)]
     pub port_forwards: Vec<PortForwardRule>,
+    /// Whether SSH agent forwarding is enabled (`ForwardAgent`).
+    #[serde(default)]
+    pub forward_agent: bool,
+    /// KeepAlive probe interval in seconds (`ServerAliveInterval`), or `None` when disabled.
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u32>,
 }
 
 impl SessionProfile {
@@ -168,6 +174,8 @@ impl SessionProfile {
             auth: AuthMethod::Agent,
             jump_hosts: Vec::new(),
             port_forwards: Vec::new(),
+            forward_agent: false,
+            keepalive_interval_secs: None,
         }
     }
 }
@@ -210,6 +218,8 @@ mod tests {
                     bind_port: 1080,
                 },
             ],
+            forward_agent: true,
+            keepalive_interval_secs: Some(30),
         };
 
         let json = serde_json::to_string(&profile).expect("serialize profile");
@@ -238,6 +248,8 @@ mod tests {
         assert_eq!(decoded.username, None);
         assert!(decoded.jump_hosts.is_empty());
         assert!(decoded.port_forwards.is_empty());
+        assert!(!decoded.forward_agent);
+        assert_eq!(decoded.keepalive_interval_secs, None);
     }
 
     #[test]

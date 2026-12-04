@@ -16,6 +16,10 @@ use crate::crypto::{
 const VAULT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("vault_meta");
 const VAULT_SECRETS_TABLE: TableDefinition<&[u8; 16], &[u8]> =
     TableDefinition::new("vault_secrets");
+pub(crate) const VAULT_SESSIONS_TABLE: TableDefinition<&[u8; 16], &[u8]> =
+    TableDefinition::new("vault_sessions");
+pub(crate) const VAULT_FOLDERS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("vault_folders");
 const HEADER_KEY: &str = "header_v1";
 
 /// Current lifecycle state of a [`VaultStore`].
@@ -74,6 +78,12 @@ impl VaultStore {
                     .map_err(|err| VaultError::Storage(err.to_string()))?;
                 let _ = write_txn
                     .open_table(VAULT_SECRETS_TABLE)
+                    .map_err(|err| VaultError::Storage(err.to_string()))?;
+                let _ = write_txn
+                    .open_table(VAULT_SESSIONS_TABLE)
+                    .map_err(|err| VaultError::Storage(err.to_string()))?;
+                let _ = write_txn
+                    .open_table(VAULT_FOLDERS_TABLE)
                     .map_err(|err| VaultError::Storage(err.to_string()))?;
             }
             write_txn
@@ -353,6 +363,10 @@ impl VaultStore {
         let header: VaultHeader = serde_json::from_slice(guard.value())
             .map_err(|err| VaultError::Corrupted(err.to_string()))?;
         Ok(Some(header))
+    }
+
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
     }
 }
 
