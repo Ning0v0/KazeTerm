@@ -8211,6 +8211,7 @@ dependencies = [
 name = "ui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "core-types",
  "gpui-kit",
  "intelligence",

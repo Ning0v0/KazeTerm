@@ -51,6 +51,21 @@ pub(crate) fn tokio_handle() -> tokio::runtime::Handle {
         .clone()
 }
 
+/// Encode `command` bytes for PTY injection, optionally appending `\r` when `execute` is `true`.
+pub fn encode_injected_command(command: &str, execute: bool) -> Vec<u8> {
+    if command.is_empty() && !execute {
+        return Vec::new();
+    }
+    if execute {
+        let mut buf = Vec::with_capacity(command.len() + 1);
+        buf.extend_from_slice(command.as_bytes());
+        buf.push(b'\r');
+        buf
+    } else {
+        command.as_bytes().to_vec()
+    }
+}
+
 /// Spawn the background Tokio loop feeding PTY/SSH output into [`TerminalEngine`]
 /// and flushing terminal query replies (e.g. DSR `\x1b[6n`) back to the transport.
 pub fn spawn_session_pump(
@@ -339,19 +354,12 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Inject `command` directly into the PTY transport, optionally appending `\r` to execute it.
+    /// Encode `command` for PTY injection, optionally appending `\r` to execute it.
     pub fn inject_command(&mut self, command: &str, execute: bool, cx: &mut Context<Self>) {
-        if command.is_empty() && !execute {
+        let bytes = encode_injected_command(command, execute);
+        if bytes.is_empty() {
             return;
         }
-        let bytes = if execute {
-            let mut buf = Vec::with_capacity(command.len() + 1);
-            buf.extend_from_slice(command.as_bytes());
-            buf.push(b'\r');
-            buf
-        } else {
-            command.as_bytes().to_vec()
-        };
 
         if execute {
             self.prompt_tracker.reset();

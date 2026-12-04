@@ -20,6 +20,7 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 memory-stats.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true

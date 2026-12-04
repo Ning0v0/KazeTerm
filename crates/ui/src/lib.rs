@@ -25,7 +25,9 @@ pub use prompt_tracker::{
     compute_accept_delta, is_sensitive_prompt_line,
 };
 pub use terminal_palette::{BackgroundRun, TerminalPalette, coalesce_row_backgrounds};
-pub use terminal_view::{TerminalFontConfig, TerminalView, spawn_session_pump};
+pub use terminal_view::{
+    TerminalFontConfig, TerminalView, encode_injected_command, spawn_session_pump,
+};
 pub use theme::{
     ActiveAppTheme, AppSettings, AppSettingsStore, AppThemeSpec, ThemeId, active_theme_id,
     apply_theme,

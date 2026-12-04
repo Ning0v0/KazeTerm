@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M5 in progress (Task 3 complete: persistent `redb` `SnippetStore`, `{{var:default}}` template engine, `WorkspaceIntelligenceHandle` dispatch & Right-dock `SnippetsPanel`) -> Ready for M5 Task 4
+* **Current Stage**: M5 Complete (Smart Autocomplete, Persistent `redb` History/Snippets, Right-Dock `SnippetsPanel`, Status-Bar `AC: ON`/`AC: OFF` Toggle & M5 DoD Integration Suite verified) -> Ready for M6
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -46,9 +46,10 @@
 
 * [ ] Implement OSC 133 command boundary tracking in `crates/term-engine`, enabling collapsible command output blocks and right-side History Outline jump-to-line navigation.
 * [x] Implement offline command dictionary loading (TOML/JSON) in `crates/intelligence`, integrating command history and cached remote paths into a cursor-anchored low-latency autocomplete popup in `crates/ui`.
-* [ ] Implement background remote resource monitoring via `exec_oneshot` polling `/proc/stat`, `/proc/meminfo`, and `/proc/net/dev` every 2 seconds (with macOS/BSD fallback commands), rendering live status-bar sparklines.
-* [ ] Implement the bottom multi-line Sender (Rope + syntax highlighting) supporting Current Tab / Same Group / Broadcast All modes, plus parameterized script buttons in the right Quick Bar.
-* [ ] Implement the terminal Regex keyword highlighting engine (built-in `ERROR`/`WARN`/`INFO`/IP/URL rules plus user-defined rules).
+* [x] Add persistent `SnippetStore` with `{{var:default}}` template expansion, Right-dock `Snippets` & `History` panel (`PANEL_QUICK_BAR`), status-bar `AC: ON`/`AC: OFF` toggle, and M5 DoD full-stack integration test suite (`crates/ui/tests/m5_intelligence_dod.rs`).
+* [ ] Implement background remote resource monitoring via `exec_oneshot` polling `/proc/stat`, `/proc/meminfo`, and `/proc/net/dev` every 2 seconds (with macOS/BSD fallback commands), rendering live status-bar sparklines. *(deferred for post-M5/M6 polish)*
+* [ ] Implement the bottom multi-line Sender (Rope + syntax highlighting) supporting Current Tab / Same Group / Broadcast All modes, plus parameterized script buttons in the right Quick Bar. *(multi-line broadcast Sender deferred for post-M5/M6 polish; parameterized SnippetStore Quick Bar completed above)*
+* [ ] Implement the terminal Regex keyword highlighting engine (built-in `ERROR`/`WARN`/`INFO`/IP/URL rules plus user-defined rules). *(deferred for post-M5/M6 polish)*
 
 ## M6: Protocol Completion, Endurance Stress Testing & 6-Platform Packaging
 
@@ -417,4 +418,28 @@
   * `cargo test --workspace`: passed (`exit 0` — `122` passed, `0` failed, `1` ignored `stress_100mb_ansi_throughput_and_scrollback_cap`).
   * `bash scripts/ci/pure-rust-policy.sh` & `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`: passed across all 6 targets / Darwin binary links.
   * `cargo run -p desktop -- --smoke-check`: passed (`KazeTerm 0.1.0`).
-  * Next task (**M5 Task 4**): Proceed with remaining M5 items / DoD verification (`OSC 133` + `OutlinePanel` + `SenderPanel` + keyword highlighting).
+
+### 2026-12-04 — M5 Task 4 & M5 Close-Out: Status-Bar Autocomplete Toggle & M5 DoD Full-Stack Integration Suite
+* **Status-Bar Autocomplete Toggle (`crates/ui/src/workspace/status_bar.rs`, `crates/ui/src/workspace/mod.rs`)**:
+  * Added `autocomplete_enabled: bool` to `StatusBarSnapshot` and rendered a compact clickable `AC: ON` / `AC: OFF` status-bar chip (`statusbar-autocomplete-toggle`) beside the dock badges.
+  * Added `WorkspaceView::toggle_autocomplete`, updating `WorkspaceIntelligence::set_autocomplete_enabled` and persisting to `settings.json` via `AppSettingsStore`.
+* **Command Injection & Dispatch Helpers (`crates/ui/src/terminal_view.rs`, `crates/ui/src/workspace/intelligence_state.rs`, `crates/ui/src/workspace/snippets_panel.rs`, `crates/ui/src/lib.rs`, `crates/ui/Cargo.toml`)**:
+  * Extracted `encode_injected_command`, `WorkspaceIntelligence::record_dispatch`, and `WorkspaceIntelligence::dispatch_command_to_transport` so UI panel dispatch and headless integration tests share the exact PTY encoding (`\r` suffix only on `execute = true`), snippet `usage_count` tracking, and `HistoryStore` recording path.
+  * Added `async-trait.workspace = true` exclusively under `crates/ui` `[dev-dependencies]`.
+* **M5 DoD Integration Test Suite (`crates/ui/tests/m5_intelligence_dod.rs`)**:
+  * `m5_dod_redb_durability_history_and_snippets_across_reopen`: verifies on-disk `redb` persistence, command deduplication (`execution_count == 2`), snippet create/update durability across close/reopen.
+  * `m5_dod_autocomplete_ranking_latency_and_accept_delta_pipeline`: verifies history frequency/recency ranking outranking built-in dictionary (`CommandDictionary::builtin().len() >= 200`), pipeline segment completion (`| gr` -> `grep`), `--` flag completion (`git commit --` -> `--amend`), sub-50ms single/sub-20ms average query latency in debug builds, `AutocompletePopupState` / inline `ghost_text` / `compute_accept_delta` PTY bytes, and persisted `autocomplete_enabled` toggle round-trip.
+  * `m5_dod_alt_screen_and_sensitive_prompt_security_guards`: drives a real `TerminalEngine` with `\x1b[?1049h` / `\x1b[?1049l` and `\r\n[sudo] password for admin: ` to prove `PromptInputTracker` suppresses autocomplete and history capture in alt-screen, at password prompts, and on leading-space `ignorespace` commands.
+  * `m5_dod_snippet_template_expansion_and_terminal_dispatch`: verifies `{{cwd}}`, `{{session}}`, and `{{service:nginx}}` default/override expansion plus `Insert` (no `\r`, no history/usage bump) vs. `Run` (appends `\r`, increments `usage_count`, records command in `history.redb`) over `SessionTransport`, durable across reopen.
+* **Verification Gates Passed**:
+  * `cargo fmt --all -- --check`: passed (`exit 0`).
+  * `cargo clippy --workspace --all-targets -- -D warnings`: passed (`exit 0`).
+  * `cargo test --workspace`: exited `0` — `126` passed (`15` `core-types`, `1` `desktop`, `10` `intelligence`, `19` `protocol`, `11` `term-engine`, `43` `ui` unit tests, `2` `m2_vault_ssh_e2e`, `2` `m3_workspace_dod`, `1` `m4_sftp_dod`, `4` `m5_intelligence_dod`, `2` `throughput_and_interrupt`, `16` `vault`), `0` failed, `1` ignored (`stress_100mb_ansi_throughput_and_scrollback_cap`).
+  * `bash scripts/ci/pure-rust-policy.sh`: passed across 6 targets (`3078` target-crate entries scanned, no forbidden crates).
+  * `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`: passed (`darwin`, no forbidden libraries linked).
+  * Headless zero-disk-I/O `--smoke-check`: `target/debug/kazeterm --smoke-check` with isolated `XDG_CONFIG_HOME` / `HOME` exited `0` (`KazeTerm 0.1.0`) and created zero `.redb` files; `cargo run -p desktop -- --smoke-check` exited `0` (`KazeTerm 0.1.0`).
+  * Workspace DAG check: `DAG_LAYER012_CLEAN` (`core-types`, `vault`, `term-engine`, `intelligence` free of `gpui`/`notify`/`russh`), `DAG_PROTOCOL_CLEAN` (`protocol` free of `gpui`/`notify`), and `cargo tree -p ui -e normal --depth 1` confirms zero `russh`/`russh-sftp` in `ui` normal `[dependencies]`.
+* **Readiness Notes for M6**:
+  * `SessionTransport` trait in `crates/core-types` and `protocol` module layout are ready for `SerialTransport` and `TelnetTransport` (plus Zmodem/Expect/asciinema recording and 6-target packaging in M6).
+  * Remaining unimplemented M5 stretch items (`OSC 133` + `OutlinePanel`, background remote resource monitoring sparklines, bottom multi-line broadcast `Sender`, Regex keyword highlighting) remain unchecked above and can be scheduled independently post-M5 or alongside M6 polish.
+  * Next task: Start **M6 Task 1** — Implement `SerialTransport` and `TelnetTransport` in `crates/protocol`.

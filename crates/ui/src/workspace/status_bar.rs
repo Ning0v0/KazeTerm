@@ -1,8 +1,11 @@
 //! Fixed slim bottom status bar displaying OS/arch, HiDPI scale, terminal geometry, and dock states.
 
 use gpui_kit::{
-    App, IntoElement, ParentElement as _, Styled as _, component::ActiveTheme as _, div, px,
+    Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, component::ActiveTheme as _, div, px,
 };
+
+use crate::workspace::WorkspaceView;
 
 /// Immutable telemetry rendered by [`render_status_bar`].
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +19,7 @@ pub struct StatusBarSnapshot {
     pub left_open: bool,
     pub right_open: bool,
     pub bottom_open: bool,
+    pub autocomplete_enabled: bool,
 }
 
 fn compact_cwd(cwd: &str, max_chars: usize) -> String {
@@ -29,12 +33,19 @@ fn compact_cwd(cwd: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-fn dock_badge(label: &'static str, open: bool, cx: &App) -> gpui_kit::Div {
-    let theme = cx.theme();
-    let (bg, fg) = if open {
-        (theme.accent, theme.accent_foreground)
+fn status_chip(
+    label: &'static str,
+    active: bool,
+    border: Hsla,
+    accent: Hsla,
+    accent_fg: Hsla,
+    muted_fg: Hsla,
+    transparent: Hsla,
+) -> gpui_kit::Div {
+    let (bg, fg) = if active {
+        (accent, accent_fg)
     } else {
-        (theme.transparent, theme.muted_foreground)
+        (transparent, muted_fg)
     };
 
     div()
@@ -42,7 +53,7 @@ fn dock_badge(label: &'static str, open: bool, cx: &App) -> gpui_kit::Div {
         .py(px(1.0))
         .rounded(px(3.0))
         .border_1()
-        .border_color(theme.border)
+        .border_color(border)
         .bg(bg)
         .text_xs()
         .text_color(fg)
@@ -50,8 +61,19 @@ fn dock_badge(label: &'static str, open: bool, cx: &App) -> gpui_kit::Div {
 }
 
 /// Render the slim fixed footer strip beneath the [`gpui_kit::component::dock::DockArea`].
-pub fn render_status_bar(snapshot: &StatusBarSnapshot, cx: &App) -> impl IntoElement {
+pub fn render_status_bar(
+    snapshot: &StatusBarSnapshot,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
     let theme = cx.theme();
+    let status_bar_bg = theme.status_bar;
+    let status_bar_border = theme.status_bar_border;
+    let muted_fg = theme.muted_foreground;
+    let border = theme.border;
+    let accent = theme.accent;
+    let accent_fg = theme.accent_foreground;
+    let transparent = theme.transparent;
+
     let grid_label = match snapshot.active_grid {
         Some((cols, rows)) => format!("{cols}×{rows}"),
         None => "--×--".to_owned(),
@@ -80,6 +102,11 @@ pub fn render_status_bar(snapshot: &StatusBarSnapshot, cx: &App) -> impl IntoEle
         cwd_suffix,
         xfer_suffix
     );
+    let ac_label = if snapshot.autocomplete_enabled {
+        "AC: ON"
+    } else {
+        "AC: OFF"
+    };
 
     div()
         .flex()
@@ -88,9 +115,9 @@ pub fn render_status_bar(snapshot: &StatusBarSnapshot, cx: &App) -> impl IntoEle
         .px(px(12.0))
         .items_center()
         .justify_between()
-        .bg(theme.status_bar)
+        .bg(status_bar_bg)
         .border_t_1()
-        .border_color(theme.status_bar_border)
+        .border_color(status_bar_border)
         .text_xs()
         .child(
             div()
@@ -98,10 +125,51 @@ pub fn render_status_bar(snapshot: &StatusBarSnapshot, cx: &App) -> impl IntoEle
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .child(div().text_color(theme.muted_foreground).child("Docks:"))
-                .child(dock_badge("L", snapshot.left_open, cx))
-                .child(dock_badge("B", snapshot.bottom_open, cx))
-                .child(dock_badge("R", snapshot.right_open, cx)),
+                .child(div().text_color(muted_fg).child("Docks:"))
+                .child(status_chip(
+                    "L",
+                    snapshot.left_open,
+                    border,
+                    accent,
+                    accent_fg,
+                    muted_fg,
+                    transparent,
+                ))
+                .child(status_chip(
+                    "B",
+                    snapshot.bottom_open,
+                    border,
+                    accent,
+                    accent_fg,
+                    muted_fg,
+                    transparent,
+                ))
+                .child(status_chip(
+                    "R",
+                    snapshot.right_open,
+                    border,
+                    accent,
+                    accent_fg,
+                    muted_fg,
+                    transparent,
+                ))
+                .child(div().w(px(1.0)).h(px(12.0)).mx(px(4.0)).bg(border))
+                .child(
+                    status_chip(
+                        ac_label,
+                        snapshot.autocomplete_enabled,
+                        border,
+                        accent,
+                        accent_fg,
+                        muted_fg,
+                        transparent,
+                    )
+                    .id("statusbar-autocomplete-toggle")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_autocomplete(cx);
+                    })),
+                ),
         )
-        .child(div().text_color(theme.muted_foreground).child(telemetry))
+        .child(div().text_color(muted_fg).child(telemetry))
 }

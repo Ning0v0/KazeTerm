@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use core_types::{Bytes, SessionTransport, TransportResult};
 use gpui_kit::{Global, WeakEntity};
 use intelligence::{
     AutocompleteEngine, CompletionCandidate, HistoryRecordRequest, HistoryStore, Snippet,
@@ -228,6 +229,42 @@ impl WorkspaceIntelligence {
             merged.insert(k.clone(), v.clone());
         }
         render_snippet_command(command, &merged)
+    }
+
+    /// Record snippet usage and command history when an injected command is executed (`Insert` skips both).
+    pub fn record_dispatch(
+        &self,
+        command: &str,
+        execute: bool,
+        snippet_id: Option<Uuid>,
+        session_label: Option<String>,
+        working_dir: Option<String>,
+    ) {
+        if !execute {
+            return;
+        }
+        if let Some(id) = snippet_id {
+            let _ = self.record_snippet_usage(id);
+        }
+        self.record_command(command.to_owned(), session_label, working_dir);
+    }
+
+    /// Send `command` (optionally with trailing `\r`) to `transport` and record execution telemetry.
+    pub async fn dispatch_command_to_transport(
+        &self,
+        transport: &dyn SessionTransport,
+        command: &str,
+        execute: bool,
+        snippet_id: Option<Uuid>,
+        session_label: Option<String>,
+        working_dir: Option<String>,
+    ) -> TransportResult<Vec<u8>> {
+        let bytes = crate::terminal_view::encode_injected_command(command, execute);
+        if !bytes.is_empty() {
+            transport.send_input(Bytes::from(bytes.clone())).await?;
+        }
+        self.record_dispatch(command, execute, snippet_id, session_label, working_dir);
+        Ok(bytes)
     }
 }
 

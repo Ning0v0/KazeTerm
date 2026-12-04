@@ -533,6 +533,13 @@ impl WorkspaceView {
         Ok((title, cwd))
     }
 
+    /// Toggle terminal autocomplete & ghost-text suggestions and persist via `AppSettingsStore`.
+    pub fn toggle_autocomplete(&mut self, cx: &mut Context<Self>) {
+        let next = !self.intelligence.autocomplete_enabled();
+        self.intelligence.set_autocomplete_enabled(next);
+        cx.notify();
+    }
+
     fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self.active_terminal_entity(cx)
             && let Some(fh) = panel.read(cx).terminal_focus_handle(cx)
@@ -824,6 +831,7 @@ impl Render for WorkspaceView {
             left_open,
             right_open,
             bottom_open,
+            autocomplete_enabled: self.intelligence.autocomplete_enabled(),
         };
 
         let theme = cx.theme();

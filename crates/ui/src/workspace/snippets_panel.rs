@@ -391,12 +391,7 @@ impl SnippetsPanel {
         match result {
             Ok((title, cwd)) => {
                 if let Some(intel) = &self.intel {
-                    if let Some(id) = snippet_id {
-                        let _ = intel.record_snippet_usage(id);
-                    }
-                    if execute {
-                        intel.record_command(command.to_owned(), Some(title), cwd);
-                    }
+                    intel.record_dispatch(command, execute, snippet_id, Some(title), cwd);
                     self.reload_lists(cx);
                 }
                 self.notice = Some((
