@@ -33,6 +33,11 @@ pub use workspace::{
         default_dock_area_state,
     },
     rank_palette_entries,
+    remote_edit::{
+        DEFAULT_DEBOUNCE, LocalFileOpener, RemoteEditManager, RemoteEditSnapshot, RemoteEditStatus,
+        SystemFileOpener, default_remote_edit_root, remote_path_short_hash,
+        sanitize_remote_filename, staging_path_for,
+    },
     session_launcher::{LaunchError, SshLaunchPlan, default_vault_path, resolve_ssh_launch_plan},
     session_manager::{SessionManagerPanel, SessionTreeRow},
     sftp_explorer::{

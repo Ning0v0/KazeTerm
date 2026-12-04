@@ -24,6 +24,9 @@ use gpui_kit::{
 
 use crate::terminal_view::tokio_handle;
 use crate::workspace::layout::PANEL_SFTP;
+use crate::workspace::remote_edit::{
+    RemoteEditManager, RemoteEditSnapshot, RemoteEditStatus, WorkspaceRemoteEditHandle,
+};
 use crate::workspace::transfer_manager::{TransferManager, WorkspaceTransferHandle};
 
 const SFTP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -376,12 +379,15 @@ pub struct SftpExplorerPanel {
     focus_handle: FocusHandle,
     sftp_ctx: Option<Arc<ActiveSftpContext>>,
     transfer_mgr: Option<Arc<TransferManager>>,
+    remote_edit_mgr: Option<Arc<RemoteEditManager>>,
     last_seen_ctx_gen: u64,
+    last_seen_edit_gen: u64,
     loaded_session: Option<SessionId>,
     session_paths: HashMap<SessionId, String>,
     current_path: String,
     path_input: Entity<InputState>,
     entries: Vec<SftpEntry>,
+    active_edits: Vec<RemoteEditSnapshot>,
     selected_path: Option<String>,
     loading: bool,
     notice: Option<(NoticeKind, String)>,
@@ -399,6 +405,9 @@ impl SftpExplorerPanel {
             .map(|h| Arc::clone(&h.ctx));
         let transfer_mgr = cx
             .try_global::<WorkspaceTransferHandle>()
+            .map(|h| Arc::clone(&h.manager));
+        let remote_edit_mgr = cx
+            .try_global::<WorkspaceRemoteEditHandle>()
             .map(|h| Arc::clone(&h.manager));
 
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder("/remote/path"));
@@ -420,6 +429,7 @@ impl SftpExplorerPanel {
                     };
                     panel.update(cx, |panel, cx| {
                         panel.sync_active_context(Some(window), cx);
+                        panel.sync_remote_edits(cx);
                     });
                     true
                 });
@@ -434,12 +444,15 @@ impl SftpExplorerPanel {
             focus_handle: cx.focus_handle(),
             sftp_ctx,
             transfer_mgr,
+            remote_edit_mgr,
             last_seen_ctx_gen: u64::MAX,
+            last_seen_edit_gen: u64::MAX,
             loaded_session: None,
             session_paths: HashMap::new(),
             current_path: ".".to_owned(),
             path_input,
             entries: Vec::new(),
+            active_edits: Vec::new(),
             selected_path: None,
             loading: false,
             notice: None,
@@ -449,6 +462,7 @@ impl SftpExplorerPanel {
             _poll_task: poll_task,
         };
         panel.sync_active_context(Some(window), cx);
+        panel.sync_remote_edits(cx);
         panel
     }
 
@@ -471,6 +485,11 @@ impl SftpExplorerPanel {
                     self.selected_path = None;
                     self.drawer = None;
                     self.notice = None;
+                    self.active_edits = self
+                        .remote_edit_mgr
+                        .as_ref()
+                        .map(|m| m.snapshot_edits(Some(session_id)))
+                        .unwrap_or_default();
                     if let Some(saved_path) = self.session_paths.get(&session_id).cloned() {
                         self.current_path = saved_path.clone();
                         if let Some(win) = window {
@@ -490,12 +509,69 @@ impl SftpExplorerPanel {
             | ActiveSftpSnapshot::Error { .. } => {
                 self.loaded_session = None;
                 self.entries.clear();
+                self.active_edits.clear();
                 self.selected_path = None;
                 self.drawer = None;
                 self.loading = false;
             }
         }
         cx.notify();
+    }
+
+    fn sync_remote_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = &self.remote_edit_mgr else {
+            return;
+        };
+        let current_gen = mgr.generation();
+        let session_filter = self.loaded_session;
+        let current_matches_session = self
+            .active_edits
+            .iter()
+            .all(|edit| Some(edit.session_id) == session_filter);
+        if current_gen == self.last_seen_edit_gen && current_matches_session {
+            return;
+        }
+        self.last_seen_edit_gen = current_gen;
+        self.active_edits = match session_filter {
+            Some(sid) => mgr.snapshot_edits(Some(sid)),
+            None => Vec::new(),
+        };
+        cx.notify();
+    }
+
+    fn edit_remote_file(&mut self, remote_path: String, cx: &mut Context<Self>) {
+        let Some((session_id, client)) = self.active_ready_client() else {
+            return;
+        };
+        let (Some(edit_mgr), Some(transfer_mgr)) = (&self.remote_edit_mgr, &self.transfer_mgr)
+        else {
+            self.notice = Some((NoticeKind::Error, "Live edit manager unavailable.".into()));
+            cx.notify();
+            return;
+        };
+        edit_mgr.open_remote_file(
+            session_id,
+            client,
+            Arc::clone(transfer_mgr),
+            remote_path.clone(),
+        );
+        self.last_seen_edit_gen = u64::MAX;
+        self.sync_remote_edits(cx);
+        self.notice = Some((
+            NoticeKind::Info,
+            format!("Opened '{remote_path}' for live editing (saves auto-upload)."),
+        ));
+        cx.notify();
+    }
+
+    fn edit_selected_file(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        if entry.file_type == SftpFileType::Directory {
+            return;
+        }
+        self.edit_remote_file(entry.path, cx);
     }
 
     fn active_ready_client(&self) -> Option<(SessionId, Arc<dyn SftpClient>)> {
@@ -1103,6 +1179,8 @@ impl Render for SftpExplorerPanel {
         let accent_fg = theme.accent_foreground;
         let primary = theme.primary;
         let danger = theme.danger;
+        let secondary = theme.secondary;
+        let success_fg = theme.success_foreground;
         let transparent = theme.transparent;
 
         let snapshot = self
@@ -1186,7 +1264,10 @@ impl Render for SftpExplorerPanel {
                         .update(cx, |s, cx| s.set_value(p, window, cx));
                 }
 
-                let has_selection = self.selected_entry().is_some();
+                let selected_entry = self.selected_entry();
+                let has_selection = selected_entry.is_some();
+                let can_edit_selection =
+                    selected_entry.is_some_and(|e| e.file_type != SftpFileType::Directory);
                 let mut root = div()
                     .size_full()
                     .flex()
@@ -1272,7 +1353,7 @@ impl Render for SftpExplorerPanel {
                                         this.open_mkdir_drawer(win, cx);
                                     })),
                             )
-                            .when_visible(has_selection, cx),
+                            .when_visible(has_selection, can_edit_selection, cx),
                     );
 
                 if let Some((kind, text)) = &self.notice {
@@ -1295,6 +1376,87 @@ impl Render for SftpExplorerPanel {
 
                 if let Some(drawer_el) = self.render_drawer(cx) {
                     root = root.child(drawer_el);
+                }
+
+                if !self.active_edits.is_empty() {
+                    let mut edits_strip = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .p(px(6.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(secondary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(accent_fg)
+                                .child(format!("Editing ({})", self.active_edits.len())),
+                        );
+
+                    for (edit_idx, edit) in self.active_edits.iter().enumerate() {
+                        let edit_id = edit.id;
+                        let status_color = match &edit.status {
+                            RemoteEditStatus::Error(_) => danger,
+                            RemoteEditStatus::Synced => success_fg,
+                            RemoteEditStatus::Uploading | RemoteEditStatus::Downloading => {
+                                accent_fg
+                            }
+                            RemoteEditStatus::Watching => muted,
+                        };
+                        let status_text = match &edit.status {
+                            RemoteEditStatus::Error(msg) => format!("Error: {msg}"),
+                            RemoteEditStatus::Synced if edit.upload_count > 0 => {
+                                format!("{} ({}↑)", edit.status.label(), edit.upload_count)
+                            }
+                            other => other.label().to_owned(),
+                        };
+
+                        edits_strip = edits_strip.child(
+                            div()
+                                .id(("sftp-edit-row", edit_idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .child(edit.file_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(status_color)
+                                                .child(status_text),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("sftp-edit-stop", edit_idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            if let Some(mgr) = &this.remote_edit_mgr {
+                                                mgr.stop_edit(edit_id);
+                                                this.last_seen_edit_gen = u64::MAX;
+                                                this.sync_remote_edits(cx);
+                                            }
+                                        })),
+                                ),
+                        );
+                    }
+                    root = root.child(edits_strip);
                 }
 
                 let mut list = div()
@@ -1365,8 +1527,12 @@ impl Render for SftpExplorerPanel {
                                 .bg(if selected { accent } else { transparent })
                                 .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                     this.selected_path = Some(row_path.clone());
-                                    if is_dir && ev.click_count() >= 2 {
-                                        this.navigate_to(row_path.clone(), false, cx);
+                                    if ev.click_count() >= 2 {
+                                        if is_dir {
+                                            this.navigate_to(row_path.clone(), false, cx);
+                                        } else {
+                                            this.edit_remote_file(row_path.clone(), cx);
+                                        }
                                     } else {
                                         cx.notify();
                                     }
@@ -1399,12 +1565,33 @@ impl Render for SftpExplorerPanel {
 }
 
 trait SelectionActionRowExt {
-    fn when_visible(self, visible: bool, cx: &mut Context<SftpExplorerPanel>) -> Self;
+    fn when_visible(
+        self,
+        visible: bool,
+        can_edit: bool,
+        cx: &mut Context<SftpExplorerPanel>,
+    ) -> Self;
 }
 
 impl SelectionActionRowExt for gpui_kit::Div {
-    fn when_visible(mut self, visible: bool, cx: &mut Context<SftpExplorerPanel>) -> Self {
+    fn when_visible(
+        mut self,
+        visible: bool,
+        can_edit: bool,
+        cx: &mut Context<SftpExplorerPanel>,
+    ) -> Self {
         if visible {
+            if can_edit {
+                self = self.child(
+                    Button::new("sftp-act-edit")
+                        .xsmall()
+                        .secondary()
+                        .label("Edit")
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.edit_selected_file(cx);
+                        })),
+                );
+            }
             self = self
                 .child(
                     Button::new("sftp-act-download")

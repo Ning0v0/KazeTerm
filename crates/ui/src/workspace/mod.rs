@@ -3,6 +3,7 @@
 pub mod command_palette;
 pub mod layout;
 pub mod panels;
+pub mod remote_edit;
 pub mod session_launcher;
 pub mod session_manager;
 pub mod sftp_explorer;
@@ -39,6 +40,7 @@ use self::layout::{
     DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_dock_area_state,
 };
 use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels};
+use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
 use self::session_manager::{SessionManagerPanel, WorkspaceVaultHandle};
 use self::sftp_explorer::{ActiveSftpContext, WorkspaceSftpHandle};
@@ -66,6 +68,7 @@ pub struct WorkspaceView {
     vault: Result<Arc<VaultStore>, String>,
     sftp_ctx: Arc<ActiveSftpContext>,
     transfer_manager: Arc<TransferManager>,
+    _remote_edit_manager: Arc<RemoteEditManager>,
     active_theme: ThemeId,
     palette: Option<Entity<CommandPaletteOverlay>>,
     _subscriptions: Vec<Subscription>,
@@ -103,6 +106,7 @@ impl WorkspaceView {
             .map_err(|err| format!("Failed to open session vault: {err}"));
         let sftp_ctx = ActiveSftpContext::new();
         let transfer_manager = TransferManager::with_default_runtime();
+        let remote_edit_manager = RemoteEditManager::with_default_runtime();
         let workspace_weak = cx.entity().downgrade();
         cx.set_global(WorkspaceVaultHandle {
             store: vault.clone(),
@@ -113,6 +117,9 @@ impl WorkspaceView {
         });
         cx.set_global(WorkspaceTransferHandle {
             manager: Arc::clone(&transfer_manager),
+        });
+        cx.set_global(WorkspaceRemoteEditHandle {
+            manager: Arc::clone(&remote_edit_manager),
         });
 
         register_workspace_panels(cx);
@@ -164,6 +171,7 @@ impl WorkspaceView {
             vault,
             sftp_ctx,
             transfer_manager,
+            _remote_edit_manager: remote_edit_manager,
             active_theme,
             palette: None,
             _subscriptions: vec![sub],

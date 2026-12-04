@@ -10,7 +10,7 @@ use core_types::{
 };
 use gpui_kit::Global;
 use protocol::{TransferOptions, download_file_with_progress, upload_file_with_progress};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 use crate::terminal_view::tokio_handle;
@@ -112,6 +112,7 @@ pub struct TransferManager {
     jobs: Arc<Mutex<Vec<TransferJobRecord>>>,
     default_policy: Arc<Mutex<TransferOverwritePolicy>>,
     generation: Arc<AtomicU64>,
+    job_notify: Arc<Notify>,
 }
 
 impl TransferManager {
@@ -123,6 +124,7 @@ impl TransferManager {
             jobs: Arc::new(Mutex::new(Vec::new())),
             default_policy: Arc::new(Mutex::new(TransferOverwritePolicy::Overwrite)),
             generation: Arc::new(AtomicU64::new(0)),
+            job_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -166,6 +168,32 @@ impl TransferManager {
             .rev()
             .map(TransferJobRecord::snapshot)
             .collect()
+    }
+
+    /// Return the current lifecycle status of job `id`, if still present.
+    pub fn job_status(&self, id: Uuid) -> Option<TransferJobStatus> {
+        self.jobs
+            .lock()
+            .expect("transfer jobs lock")
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| job.status.clone())
+    }
+
+    /// Suspend asynchronously until job `id` reaches a terminal state or is removed.
+    pub async fn wait_for_job(&self, id: Uuid) -> Option<TransferJobStatus> {
+        loop {
+            let notified = self.job_notify.notified();
+            tokio::pin!(notified);
+            // Register listener before inspecting `job_status` to avoid missed wakeups.
+            notified.as_mut().enable();
+
+            match self.job_status(id) {
+                Some(status) if status.is_terminal() => return Some(status),
+                None => return None,
+                Some(_) => notified.await,
+            }
+        }
     }
 
     /// Enqueue a local -> remote file upload executed concurrently on Tokio.
@@ -337,6 +365,7 @@ impl TransferManager {
         }
         if found {
             self.bump_generation();
+            self.job_notify.notify_waiters();
         }
         found
     }
@@ -404,6 +433,7 @@ impl TransferManager {
         }
         if updated {
             self.bump_generation();
+            self.job_notify.notify_waiters();
         }
     }
 
@@ -418,6 +448,7 @@ impl TransferManager {
         }
         if updated {
             self.bump_generation();
+            self.job_notify.notify_waiters();
         }
     }
 }

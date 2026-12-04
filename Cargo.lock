@@ -8209,6 +8209,7 @@ dependencies = [
  "gpui-kit",
  "intelligence",
  "memory-stats",
+ "notify",
  "protocol",
  "russh",
  "serde",

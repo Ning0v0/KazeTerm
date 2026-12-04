@@ -26,6 +26,7 @@ use crate::workspace::layout::{
     PANEL_OUTLINE, PANEL_QUICK_BAR, PANEL_SENDER, PANEL_SESSIONS, PANEL_SFTP, PANEL_TERMINAL,
     PANEL_TRANSFERS,
 };
+use crate::workspace::remote_edit::WorkspaceRemoteEditHandle;
 use crate::workspace::session_manager::SessionManagerPanel;
 use crate::workspace::sftp_explorer::{SftpExplorerPanel, WorkspaceSftpHandle};
 use crate::workspace::transfer_queue::TransferQueuePanel;
@@ -360,6 +361,9 @@ impl BasePanel for TerminalPanel {
         self.closed = true;
         if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
             handle.ctx.evict_session(self.session_id);
+        }
+        if let Some(handle) = cx.try_global::<WorkspaceRemoteEditHandle>() {
+            handle.manager.close_session(self.session_id);
         }
         if let TerminalPanelContent::Live(view) = &self.content {
             view.read(cx).close_transport();
