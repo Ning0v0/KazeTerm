@@ -3,6 +3,7 @@
 pub mod command_palette;
 pub mod intelligence_state;
 pub mod layout;
+pub mod outline_panel;
 pub mod panels;
 pub mod remote_edit;
 pub mod session_launcher;
@@ -505,6 +506,76 @@ impl WorkspaceView {
         let panel = self.active_terminal_entity(cx)?;
         let p = panel.read(cx);
         Some((p.title_text().to_string(), p.working_dir(cx)))
+    }
+
+    /// Return `(session_id, title, engine)` for the active center terminal tab, if live.
+    pub fn active_terminal_engine(
+        &self,
+        cx: &App,
+    ) -> Option<(SessionId, String, Arc<term_engine::TerminalEngine>)> {
+        let panel = self.active_terminal_entity(cx)?;
+        let p = panel.read(cx);
+        let engine = p.engine(cx)?;
+        Some((p.session_id(), p.title_text().to_string(), engine))
+    }
+
+    /// Jump the active terminal viewport to `block_id` (auto-unfolding if needed) and focus it.
+    pub fn jump_active_terminal_to_block(
+        &mut self,
+        block_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = self.active_terminal_entity(cx) else {
+            return false;
+        };
+        let (engine, fh) = {
+            let p = panel.read(cx);
+            (p.engine(cx), p.terminal_focus_handle(cx))
+        };
+        let Some(engine) = engine else {
+            return false;
+        };
+        let jumped = engine.jump_to_block(block_id);
+        if jumped {
+            if let Some(fh) = fh {
+                window.focus(&fh, cx);
+            }
+            cx.notify();
+        }
+        jumped
+    }
+
+    /// Toggle output folding for `block_id` in the active center terminal tab.
+    pub fn toggle_active_terminal_fold_block(
+        &mut self,
+        block_id: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, _, engine)) = self.active_terminal_engine(cx) else {
+            return false;
+        };
+        let changed = engine.toggle_fold_block(block_id);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Fold or unfold all foldable `OSC 133` command blocks in the active terminal tab.
+    pub fn set_active_terminal_all_folded(
+        &mut self,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some((_, _, engine)) = self.active_terminal_engine(cx) else {
+            return 0;
+        };
+        let changed = engine.set_all_blocks_folded(folded);
+        if changed > 0 {
+            cx.notify();
+        }
+        changed
     }
 
     /// Dispatch `command` (optionally executing with `\r`) into the active center terminal tab.

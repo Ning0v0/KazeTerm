@@ -7,6 +7,8 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape as AlacrittyCursorShape, NamedColor},
 };
 
+use crate::osc133::CommandBlock;
+
 /// Named terminal color slots mapped by the UI theme engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TerminalNamedColor {
@@ -327,15 +329,19 @@ pub struct SelectionBounds {
 }
 
 impl SelectionBounds {
-    /// Return `true` if viewport cell `(row, col)` lies within this selection given `display_offset`.
-    pub fn contains_viewport_cell(&self, row: usize, col: usize, display_offset: usize) -> bool {
-        let line = row as i32 - display_offset as i32;
+    /// Return `true` if grid coordinate `(line, col)` lies within this selection.
+    pub fn contains_grid_cell(&self, line: i32, col: usize) -> bool {
         if line < self.start.line || line > self.end.line {
             return false;
         }
         let after_start = col >= self.start.col || (line != self.start.line && !self.is_block);
         let before_end = col <= self.end.col || (line != self.end.line && !self.is_block);
         after_start && before_end
+    }
+
+    /// Return `true` if viewport cell `(row, col)` lies within this selection given `display_offset`.
+    pub fn contains_viewport_cell(&self, row: usize, col: usize, display_offset: usize) -> bool {
+        self.contains_grid_cell(row as i32 - display_offset as i32, col)
     }
 }
 
@@ -347,6 +353,16 @@ impl From<SelectionRange> for SelectionBounds {
             is_block: value.is_block,
         }
     }
+}
+
+/// Viewport gutter / summary marker for a foldable `OSC 133` command block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportFoldMarker {
+    pub viewport_row: usize,
+    pub block_id: u64,
+    pub folded: bool,
+    pub hidden_lines: usize,
+    pub is_summary_row: bool,
 }
 
 /// Immutable, UI-agnostic snapshot of the visible terminal viewport.
@@ -363,6 +379,10 @@ pub struct TerminalSnapshot {
     pub app_cursor_mode: bool,
     pub generation: u64,
     pub working_dir: Option<String>,
+    pub command_blocks: Vec<CommandBlock>,
+    /// Underlying grid line index for each viewport row (`None` for folded summary / padding rows).
+    pub row_lines: Vec<Option<i32>>,
+    pub fold_markers: Vec<ViewportFoldMarker>,
     /// Viewport rows (`lines.len() == rows`), each with `cols` cells.
     pub lines: Vec<Vec<SnapshotCell>>,
 }
@@ -371,6 +391,40 @@ impl TerminalSnapshot {
     /// Return `true` if the terminal is currently in Alternate Screen buffer mode (`vim`, `less`, etc.).
     pub fn is_alt_screen(&self) -> bool {
         self.alt_screen
+    }
+
+    /// Return the captured `OSC 133` command blocks as of this snapshot.
+    pub fn command_blocks(&self) -> &[CommandBlock] {
+        &self.command_blocks
+    }
+
+    /// Map a viewport row index to its underlying grid line (`None` for synthetic summary rows).
+    pub fn row_grid_line(&self, row: usize) -> Option<i32> {
+        self.row_lines.get(row).copied().flatten()
+    }
+
+    /// Return `true` if viewport cell `(row, col)` is highlighted by the active selection.
+    pub fn is_cell_selected(&self, row: usize, col: usize) -> bool {
+        let Some(selection) = self.selection else {
+            return false;
+        };
+        let Some(line) = self.row_grid_line(row) else {
+            return false;
+        };
+        selection.contains_grid_cell(line, col)
+    }
+
+    /// Return fold markers for prompt rows and folded summary rows currently visible in viewport.
+    pub fn fold_markers(&self) -> &[ViewportFoldMarker] {
+        &self.fold_markers
+    }
+
+    /// If viewport `row` is a collapsed output summary row, return its `CommandBlock::id`.
+    pub fn summary_block_at_row(&self, row: usize) -> Option<u64> {
+        self.fold_markers
+            .iter()
+            .find(|marker| marker.is_summary_row && marker.viewport_row == row)
+            .map(|marker| marker.block_id)
     }
 
     /// Borrow the cell at viewport `(row, col)`.

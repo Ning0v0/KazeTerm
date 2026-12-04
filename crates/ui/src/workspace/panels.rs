@@ -26,6 +26,7 @@ use crate::workspace::layout::{
     PANEL_OUTLINE, PANEL_QUICK_BAR, PANEL_SENDER, PANEL_SESSIONS, PANEL_SFTP, PANEL_TERMINAL,
     PANEL_TRANSFERS,
 };
+use crate::workspace::outline_panel::HistoryOutlinePanel;
 use crate::workspace::remote_edit::WorkspaceRemoteEditHandle;
 use crate::workspace::session_manager::SessionManagerPanel;
 use crate::workspace::sftp_explorer::{SftpExplorerPanel, WorkspaceSftpHandle};
@@ -583,14 +584,6 @@ macro_rules! define_placeholder_panel {
 }
 
 define_placeholder_panel!(
-    OutlinePanel,
-    PANEL_OUTLINE,
-    "Outline",
-    "Command History Outline (M5)",
-    "OSC 133 semantic command block navigation and collapsible output index."
-);
-
-define_placeholder_panel!(
     SenderPanel,
     PANEL_SENDER,
     "Sender",
@@ -645,8 +638,8 @@ pub fn register_workspace_panels(cx: &mut App) {
     register_panel(cx, PANEL_SFTP, |_ctx, window, cx| {
         panel_handle(cx.new(|cx| SftpExplorerPanel::new(window, cx)))
     });
-    register_panel(cx, PANEL_OUTLINE, |_ctx, _window, cx| {
-        panel_handle(cx.new(OutlinePanel::new))
+    register_panel(cx, PANEL_OUTLINE, |_ctx, window, cx| {
+        panel_handle(cx.new(|cx| HistoryOutlinePanel::new(window, cx)))
     });
     register_panel(cx, PANEL_QUICK_BAR, |_ctx, window, cx| {
         panel_handle(cx.new(|cx| SnippetsPanel::new(window, cx)))

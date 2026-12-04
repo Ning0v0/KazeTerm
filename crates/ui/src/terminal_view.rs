@@ -29,7 +29,7 @@ use crate::{
         AutocompletePopupState, PromptInputTracker, PromptTrackerOutcome, compute_accept_delta,
     },
     terminal_input::{encode_keystroke, encode_paste, is_copy_shortcut, is_paste_shortcut},
-    terminal_palette::{TerminalPalette, coalesce_row_backgrounds},
+    terminal_palette::{TerminalPalette, coalesce_row_backgrounds_for_line},
     workspace::intelligence_state::WorkspaceIntelligenceHandle,
 };
 
@@ -605,6 +605,12 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let (row, col, side) = self.point_to_cell(event.position);
+        let snap = self.engine.snapshot();
+        if let Some(block_id) = snap.summary_block_at_row(row) {
+            self.engine.toggle_fold_block(block_id);
+            cx.notify();
+            return;
+        }
         let kind = if event.modifiers.alt {
             SelectionKind::Block
         } else if event.click_count >= 3 {
@@ -828,6 +834,52 @@ impl Render for TerminalView {
             None
         };
 
+        let gutter_chips: Vec<_> =
+            if self.engine.has_command_blocks() && !self.engine.is_alt_screen() {
+                let (_, cell_h) = self.cell_metrics.get();
+                let ch = f32::from(cell_h).max(1.0);
+                self.engine
+                    .viewport_fold_markers()
+                    .into_iter()
+                    .filter(|m| !m.is_summary_row && (m.hidden_lines >= 2 || m.folded))
+                    .map(|m| {
+                        let block_id = m.block_id;
+                        let label = if m.folded {
+                            format!("▶ {}", m.hidden_lines)
+                        } else {
+                            "▼".to_owned()
+                        };
+                        let top_px = (m.viewport_row as f32) * ch + 1.0;
+                        let (chip_bg, chip_fg) = if m.folded {
+                            (popup_accent, popup_accent_fg)
+                        } else {
+                            (popup_bg, popup_muted)
+                        };
+                        div()
+                            .id(("term-fold-gutter", block_id))
+                            .absolute()
+                            .top(px(top_px))
+                            .right(px(6.0))
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(popup_border)
+                            .bg(chip_bg)
+                            .text_xs()
+                            .text_color(chip_fg)
+                            .cursor_pointer()
+                            .child(label)
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.engine.toggle_fold_block(block_id);
+                                cx.notify();
+                            }))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
         div()
             .id("terminal-view")
             .relative()
@@ -911,10 +963,9 @@ impl Render for TerminalView {
                         for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
                             let row_y = bounds.origin.y + px((row_idx as f32) * ch);
 
-                            for run in coalesce_row_backgrounds(
+                            for run in coalesce_row_backgrounds_for_line(
                                 row_cells,
-                                row_idx,
-                                snapshot.display_offset,
+                                snapshot.row_grid_line(row_idx),
                                 snapshot.selection,
                                 &palette,
                             ) {
@@ -940,16 +991,7 @@ impl Render for TerminalView {
                                     continue;
                                 }
 
-                                let selected = snapshot
-                                    .selection
-                                    .map(|sel| {
-                                        sel.contains_viewport_cell(
-                                            row_idx,
-                                            col_idx,
-                                            snapshot.display_offset,
-                                        )
-                                    })
-                                    .unwrap_or(false);
+                                let selected = snapshot.is_cell_selected(row_idx, col_idx);
                                 let (fg, _) = palette.effective_colors(cell, selected);
 
                                 let shaped = cache.get_or_shape(
@@ -1067,6 +1109,7 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .children(gutter_chips)
             .children(popup_el)
     }
 }

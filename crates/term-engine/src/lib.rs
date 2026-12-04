@@ -3,6 +3,7 @@
 pub mod config;
 pub mod engine;
 pub mod events;
+pub mod osc133;
 pub mod osc7;
 pub mod snapshot;
 
@@ -10,9 +11,13 @@ pub use config::{DEFAULT_SCROLLBACK_LINES, TerminalConfig};
 pub use engine::{CellSide, ScrollDelta, SelectionKind, TerminalEngine};
 pub use events::{ClipboardTarget, TerminalOutputEvent};
 pub use osc7::{MAX_OSC7_PAYLOAD_BYTES, Osc7Tracker, parse_osc7_uri};
+pub use osc133::{
+    CommandBlock, MAX_COMMAND_BLOCKS, MAX_OSC133_PAYLOAD_BYTES, Osc133Event, Osc133Tracker,
+    parse_osc133_payload,
+};
 pub use snapshot::{
     CellFlags, CursorShape, CursorState, GridPoint, SelectionBounds, SnapshotCell, TerminalColor,
-    TerminalNamedColor, TerminalSnapshot,
+    TerminalNamedColor, TerminalSnapshot, ViewportFoldMarker,
 };
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).

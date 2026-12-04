@@ -244,13 +244,29 @@ pub fn coalesce_row_backgrounds(
     selection: Option<SelectionBounds>,
     palette: &TerminalPalette,
 ) -> Vec<BackgroundRun> {
+    coalesce_row_backgrounds_for_line(
+        cells,
+        Some(row as i32 - display_offset as i32),
+        selection,
+        palette,
+    )
+}
+
+/// Merge horizontally adjacent cells sharing the same non-default background color for an explicit grid `line`.
+pub fn coalesce_row_backgrounds_for_line(
+    cells: &[SnapshotCell],
+    grid_line: Option<i32>,
+    selection: Option<SelectionBounds>,
+    palette: &TerminalPalette,
+) -> Vec<BackgroundRun> {
     let mut runs: Vec<BackgroundRun> = Vec::new();
     let mut active: Option<BackgroundRun> = None;
 
     for (col, cell) in cells.iter().enumerate() {
-        let selected = selection
-            .map(|sel| sel.contains_viewport_cell(row, col, display_offset))
-            .unwrap_or(false);
+        let selected = match (grid_line, selection) {
+            (Some(line), Some(sel)) => sel.contains_grid_cell(line, col),
+            _ => false,
+        };
         let (_, bg) = palette.effective_colors(cell, selected);
 
         if bg == palette.background {

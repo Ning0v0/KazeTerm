@@ -8,21 +8,22 @@ use std::sync::{
 use alacritty_terminal::{
     Term,
     grid::{Dimensions, Scroll},
-    index::{Column, Point, Side},
+    index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
-    term::{TermMode, point_to_viewport, viewport_to_point},
+    term::{TermMode, cell::Flags as AlacrittyCellFlags, point_to_viewport, viewport_to_point},
     vte::ansi::Processor,
 };
-use core_types::TerminalSize;
+use core_types::{PromptMarkKind, TerminalSize};
 use parking_lot::{FairMutex, Mutex};
 
 use crate::{
     config::TerminalConfig,
     events::{EngineEventProxy, TerminalOutputEvent},
     osc7::Osc7Tracker,
+    osc133::{CommandBlock, CommandBlockIndex, Osc133Tracker},
     snapshot::{
         CellFlags, CursorShape, CursorState, SelectionBounds, SnapshotCell, TerminalColor,
-        TerminalSnapshot,
+        TerminalNamedColor, TerminalSnapshot, ViewportFoldMarker,
     },
 };
 
@@ -123,14 +124,19 @@ impl Dimensions for TermDimensions {
 
 /// Thread-safe VT100/VT220/xterm/TrueColor terminal emulation engine with fair locking
 /// and lock-free dirty-flag coalescing for GPU frame pacing.
+///
+/// Strict lock ordering across all methods: `parser` -> `term` -> `blocks`.
 pub struct TerminalEngine {
     term: FairMutex<Term<EngineEventProxy>>,
     parser: Mutex<Processor>,
     osc7: Mutex<Osc7Tracker>,
+    osc133: Mutex<Osc133Tracker>,
+    blocks: Mutex<CommandBlockIndex>,
     events: EngineEventProxy,
     dirty: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     cwd_generation: AtomicU64,
+    blocks_generation: AtomicU64,
 }
 
 impl TerminalEngine {
@@ -146,10 +152,13 @@ impl TerminalEngine {
             term: FairMutex::new(term),
             parser: Mutex::new(Processor::new()),
             osc7: Mutex::new(Osc7Tracker::new()),
+            osc133: Mutex::new(Osc133Tracker::new()),
+            blocks: Mutex::new(CommandBlockIndex::new()),
             events,
             dirty,
             generation,
             cwd_generation: AtomicU64::new(0),
+            blocks_generation: AtomicU64::new(0),
         }
     }
 
@@ -170,11 +179,60 @@ impl TerminalEngine {
                 .store(osc7.generation(), Ordering::Release);
         }
 
-        // Lock ordering invariant: `parser` is ONLY ever acquired here, always before `term`.
+        // Lock ordering invariant: `parser` -> `term` -> `blocks`.
         let mut parser = self.parser.lock();
+        let mut osc133 = self.osc133.lock();
         for chunk in bytes.chunks(FEED_CHUNK_SIZE) {
             let mut term = self.term.lock();
-            parser.advance(&mut *term, chunk);
+            let mut prev_history = term.history_size();
+            let mut offset = 0usize;
+
+            while offset < chunk.len() {
+                let (consumed, maybe_event) = osc133.scan_next_event(&chunk[offset..]);
+                if consumed == 0 {
+                    break;
+                }
+                let slice = &chunk[offset..offset + consumed];
+                parser.advance(&mut *term, slice);
+                offset += consumed;
+
+                let new_history = term.history_size();
+                if new_history != prev_history {
+                    if !term.mode().contains(TermMode::ALT_SCREEN) {
+                        let delta = prev_history as i32 - new_history as i32;
+                        let mut blocks = self.blocks.lock();
+                        blocks.shift_lines(delta, -(new_history as i32));
+                        self.blocks_generation
+                            .store(blocks.generation(), Ordering::Release);
+                    }
+                    prev_history = new_history;
+                }
+
+                if let Some(event) = maybe_event
+                    && !term.mode().contains(TermMode::ALT_SCREEN)
+                {
+                    let cursor = term.grid().cursor.point;
+                    let line = cursor.line.0;
+                    let col = cursor.column.0;
+                    let mut blocks = self.blocks.lock();
+                    match event.kind {
+                        PromptMarkKind::PromptStart => blocks.on_prompt_start(line),
+                        PromptMarkKind::CommandStart => blocks.on_command_start(line, col),
+                        PromptMarkKind::OutputStart => {
+                            let preview = blocks
+                                .pending_command_start()
+                                .map(|(sl, sc)| extract_command_preview(&term, sl, sc, line, col))
+                                .unwrap_or_default();
+                            blocks.on_output_start(line, col, preview);
+                        }
+                        PromptMarkKind::CommandFinished => {
+                            blocks.on_command_finished(line, col, event.exit_code);
+                        }
+                    }
+                    self.blocks_generation
+                        .store(blocks.generation(), Ordering::Release);
+                }
+            }
         }
         self.mark_dirty();
     }
@@ -184,7 +242,16 @@ impl TerminalEngine {
         let dims = TermDimensions::from(size);
         {
             let mut term = self.term.lock();
+            let prev_history = term.history_size();
             term.resize(dims);
+            let new_history = term.history_size();
+            if new_history != prev_history && !term.mode().contains(TermMode::ALT_SCREEN) {
+                let delta = prev_history as i32 - new_history as i32;
+                let mut blocks = self.blocks.lock();
+                blocks.shift_lines(delta, -(new_history as i32));
+                self.blocks_generation
+                    .store(blocks.generation(), Ordering::Release);
+            }
         }
         self.mark_dirty();
     }
@@ -227,7 +294,10 @@ impl TerminalEngine {
     pub fn start_selection(&self, row: usize, col: usize, kind: SelectionKind, side: CellSide) {
         {
             let mut term = self.term.lock();
-            let point = clamp_viewport_to_point(&term, row, col);
+            let point = {
+                let blocks = self.blocks.lock();
+                clamp_viewport_to_point(&term, blocks.blocks(), row, col)
+            };
             term.selection = Some(Selection::new(kind.into(), point, side.into()));
         }
         self.mark_dirty();
@@ -237,7 +307,10 @@ impl TerminalEngine {
     pub fn update_selection(&self, row: usize, col: usize, side: CellSide) {
         let updated = {
             let mut term = self.term.lock();
-            let point = clamp_viewport_to_point(&term, row, col);
+            let point = {
+                let blocks = self.blocks.lock();
+                clamp_viewport_to_point(&term, blocks.blocks(), row, col)
+            };
             if let Some(selection) = term.selection.as_mut() {
                 selection.update(point, side.into());
                 true
@@ -291,6 +364,184 @@ impl TerminalEngine {
         self.cwd_generation.load(Ordering::Acquire)
     }
 
+    /// Snapshot all tracked `OSC 133` command blocks in chronological order.
+    pub fn command_blocks(&self) -> Vec<CommandBlock> {
+        self.blocks.lock().blocks().to_vec()
+    }
+
+    /// Return `true` when at least one `OSC 133` command block has been captured.
+    pub fn has_command_blocks(&self) -> bool {
+        !self.blocks.lock().is_empty()
+    }
+
+    /// Monotonically increasing generation counter bumped whenever `command_blocks` changes.
+    pub fn command_blocks_generation(&self) -> u64 {
+        self.blocks_generation.load(Ordering::Acquire)
+    }
+
+    /// Toggle folded state on `block_id`, returning `true` if the block was found and changed.
+    pub fn toggle_fold_block(&self, block_id: u64) -> bool {
+        let changed = {
+            let term = self.term.lock();
+            let cursor_line = term.grid().cursor.point.line.0;
+            let mut blocks = self.blocks.lock();
+            let changed = blocks.toggle_fold(block_id, cursor_line);
+            if changed {
+                self.blocks_generation
+                    .store(blocks.generation(), Ordering::Release);
+            }
+            changed
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// Explicitly set folded state on `block_id`, returning `true` if state changed.
+    pub fn set_block_folded(&self, block_id: u64, folded: bool) -> bool {
+        let changed = {
+            let term = self.term.lock();
+            let cursor_line = term.grid().cursor.point.line.0;
+            let mut blocks = self.blocks.lock();
+            let changed = blocks.set_folded(block_id, folded, cursor_line);
+            if changed {
+                self.blocks_generation
+                    .store(blocks.generation(), Ordering::Release);
+            }
+            changed
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// Fold or unfold all eligible completed blocks, returning the count of blocks updated.
+    pub fn set_all_blocks_folded(&self, folded: bool) -> usize {
+        let changed = {
+            let term = self.term.lock();
+            let cursor_line = term.grid().cursor.point.line.0;
+            let mut blocks = self.blocks.lock();
+            let changed = blocks.set_all_folded(folded, cursor_line);
+            if changed > 0 {
+                self.blocks_generation
+                    .store(blocks.generation(), Ordering::Release);
+            }
+            changed
+        };
+        if changed > 0 {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// Scroll the viewport so grid `line` becomes visible, automatically unfolding enclosing blocks.
+    pub fn scroll_to_line(&self, line: i32) {
+        let mut dirty = false;
+        {
+            let mut term = self.term.lock();
+            let cols_rows = term.screen_lines();
+            let history_size = term.history_size();
+            let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+            let cursor_line = term.grid().cursor.point.line.0;
+
+            let visual_rows = {
+                let mut blocks = self.blocks.lock();
+                if blocks.unfold_containing_or_starting_at(line) {
+                    self.blocks_generation
+                        .store(blocks.generation(), Ordering::Release);
+                    dirty = true;
+                }
+                let (visual_rows, _) = build_visual_rows(
+                    blocks.blocks(),
+                    history_size,
+                    cols_rows,
+                    cursor_line,
+                    alt_screen,
+                );
+                visual_rows
+            };
+
+            let target_idx = visual_rows
+                .iter()
+                .position(|vr| matches!(vr, VisualRow::GridLine(l) if *l == line))
+                .unwrap_or_else(|| {
+                    let top_line = -(history_size as i32);
+                    (line - top_line).clamp(0, visual_rows.len().saturating_sub(1) as i32) as usize
+                });
+
+            let max_scroll = visual_rows.len().saturating_sub(cols_rows);
+            let target_offset = max_scroll.saturating_sub(target_idx);
+            let current_offset = term.grid().display_offset();
+            let delta = target_offset as i32 - current_offset as i32;
+            if delta != 0 {
+                term.scroll_display(Scroll::Delta(delta));
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.mark_dirty();
+        }
+    }
+
+    /// Unfold (if folded) and scroll viewport to `block_id`'s prompt line, returning `true` if found.
+    pub fn jump_to_block(&self, block_id: u64) -> bool {
+        let prompt_line = self
+            .blocks
+            .lock()
+            .blocks()
+            .iter()
+            .find(|b| b.id == block_id)
+            .map(|b| b.prompt_line);
+        let Some(prompt_line) = prompt_line else {
+            return false;
+        };
+        self.scroll_to_line(prompt_line);
+        true
+    }
+
+    /// Capture lightweight viewport gutter/summary markers for `OSC 133` foldable blocks.
+    pub fn viewport_fold_markers(&self) -> Vec<ViewportFoldMarker> {
+        let term = self.term.lock();
+        let blocks = self.blocks.lock();
+        if blocks.is_empty() || term.mode().contains(TermMode::ALT_SCREEN) {
+            return Vec::new();
+        }
+        let rows = term.screen_lines();
+        let history_size = term.history_size();
+        let display_offset = term.grid().display_offset();
+        let cursor_line = term.grid().cursor.point.line.0;
+        let (visual_rows, _) =
+            build_visual_rows(blocks.blocks(), history_size, rows, cursor_line, false);
+        let (window_start, window_end, _) =
+            compute_viewport_window(visual_rows.len(), rows, display_offset);
+
+        let mut markers = Vec::new();
+        let mut row_lines = Vec::with_capacity(rows);
+        for (vp_row, vr) in visual_rows[window_start..window_end].iter().enumerate() {
+            match vr {
+                VisualRow::GridLine(line) => row_lines.push(Some(*line)),
+                VisualRow::FoldSummary {
+                    block_id,
+                    hidden_lines,
+                    ..
+                } => {
+                    row_lines.push(None);
+                    markers.push(ViewportFoldMarker {
+                        viewport_row: vp_row,
+                        block_id: *block_id,
+                        folded: true,
+                        hidden_lines: *hidden_lines,
+                        is_summary_row: true,
+                    });
+                }
+            }
+        }
+        append_prompt_fold_markers(blocks.blocks(), &row_lines, &mut markers);
+        markers
+    }
+
     /// Return `true` when the terminal is currently in Alternate Screen buffer mode (`?1049h`).
     pub fn is_alt_screen(&self) -> bool {
         self.term.lock().mode().contains(TermMode::ALT_SCREEN)
@@ -308,56 +559,161 @@ impl TerminalEngine {
 
     /// Capture an immutable, UI-agnostic snapshot of the currently visible viewport.
     pub fn snapshot(&self) -> TerminalSnapshot {
-        let (cols, rows, display_offset, history_size, generation, lines, cursor, selection, mode) = {
+        let (
+            cols,
+            rows,
+            display_offset,
+            history_size,
+            generation,
+            lines,
+            cursor,
+            selection,
+            mode,
+            command_blocks,
+            row_lines,
+            fold_markers,
+        ) = {
             let term = self.term.lock();
+            let blocks = self.blocks.lock();
+            let command_blocks = blocks.blocks().to_vec();
+
             let cols = term.columns();
             let rows = term.screen_lines();
             let history_size = term.history_size();
             let generation = self.generation.load(Ordering::Acquire);
 
             let content = term.renderable_content();
-            let display_offset = content.display_offset;
+            let raw_display_offset = content.display_offset;
             let palette = content.colors;
             let mode = content.mode;
+            let alt_screen = mode.contains(TermMode::ALT_SCREEN);
+            let cursor_shape: CursorShape = content.cursor.shape.into();
+            let cursor_point = content.cursor.point;
+            let cursor_visible_flag =
+                mode.contains(TermMode::SHOW_CURSOR) && cursor_shape != CursorShape::Hidden;
+
+            let (visual_rows, has_active_folds) = build_visual_rows(
+                &command_blocks,
+                history_size,
+                rows,
+                cursor_point.line.0,
+                alt_screen,
+            );
 
             let mut lines = vec![vec![SnapshotCell::default(); cols]; rows];
-            for indexed in content.display_iter {
-                let Some(vp) = point_to_viewport(display_offset, indexed.point) else {
-                    continue;
-                };
-                let row = vp.line;
-                let col = vp.column.0;
-                if row >= rows || col >= cols {
-                    continue;
-                }
-                let cell = indexed.cell;
-                lines[row][col] = SnapshotCell {
-                    c: cell.c,
-                    zerowidth: cell.zerowidth().map(<[char]>::to_vec),
-                    fg: TerminalColor::from_alacritty(cell.fg, palette),
-                    bg: TerminalColor::from_alacritty(cell.bg, palette),
-                    flags: CellFlags::from_alacritty(cell.flags),
-                };
-            }
+            let mut row_lines = Vec::with_capacity(rows);
+            let mut fold_markers = Vec::new();
+            let (display_offset, cursor) = if has_active_folds {
+                let (window_start, window_end, eff_offset) =
+                    compute_viewport_window(visual_rows.len(), rows, raw_display_offset);
+                let grid = term.grid();
 
-            let cursor_shape: CursorShape = content.cursor.shape.into();
-            let cursor_vp = point_to_viewport(display_offset, content.cursor.point);
-            let cursor = match cursor_vp {
-                Some(vp) if vp.line < rows && vp.column.0 < cols => CursorState {
-                    col: vp.column.0,
-                    row: vp.line,
-                    shape: cursor_shape,
-                    visible: mode.contains(TermMode::SHOW_CURSOR)
-                        && cursor_shape != CursorShape::Hidden,
-                },
-                _ => CursorState {
-                    col: content.cursor.point.column.0.min(cols.saturating_sub(1)),
-                    row: rows.saturating_sub(1),
-                    shape: cursor_shape,
-                    visible: false,
-                },
+                for (vp_row, vr) in visual_rows[window_start..window_end].iter().enumerate() {
+                    match vr {
+                        VisualRow::GridLine(line) => {
+                            let grid_row = &grid[Line(*line)];
+                            for col in 0..cols {
+                                let cell = &grid_row[Column(col)];
+                                lines[vp_row][col] = SnapshotCell {
+                                    c: cell.c,
+                                    zerowidth: cell.zerowidth().map(<[char]>::to_vec),
+                                    fg: TerminalColor::from_alacritty(cell.fg, palette),
+                                    bg: TerminalColor::from_alacritty(cell.bg, palette),
+                                    flags: CellFlags::from_alacritty(cell.flags),
+                                };
+                            }
+                            row_lines.push(Some(*line));
+                        }
+                        VisualRow::FoldSummary {
+                            block_id,
+                            hidden_lines,
+                            ..
+                        } => {
+                            let label = format!("▶ [folded {hidden_lines} lines]");
+                            for (col, ch) in label.chars().take(cols).enumerate() {
+                                lines[vp_row][col] = SnapshotCell {
+                                    c: ch,
+                                    zerowidth: None,
+                                    fg: TerminalColor::Named(TerminalNamedColor::BrightCyan),
+                                    bg: TerminalColor::Named(TerminalNamedColor::Background),
+                                    flags: CellFlags::BOLD,
+                                };
+                            }
+                            row_lines.push(None);
+                            fold_markers.push(ViewportFoldMarker {
+                                viewport_row: vp_row,
+                                block_id: *block_id,
+                                folded: true,
+                                hidden_lines: *hidden_lines,
+                                is_summary_row: true,
+                            });
+                        }
+                    }
+                }
+                while row_lines.len() < rows {
+                    row_lines.push(None);
+                }
+
+                let cursor_line = cursor_point.line.0;
+                let cursor_vp_row = row_lines
+                    .iter()
+                    .position(|mapped| *mapped == Some(cursor_line));
+                let cursor = match cursor_vp_row {
+                    Some(vp_row) if cursor_point.column.0 < cols => CursorState {
+                        col: cursor_point.column.0,
+                        row: vp_row,
+                        shape: cursor_shape,
+                        visible: cursor_visible_flag,
+                    },
+                    _ => CursorState {
+                        col: cursor_point.column.0.min(cols.saturating_sub(1)),
+                        row: rows.saturating_sub(1),
+                        shape: cursor_shape,
+                        visible: false,
+                    },
+                };
+                (eff_offset, cursor)
+            } else {
+                for indexed in content.display_iter {
+                    let Some(vp) = point_to_viewport(raw_display_offset, indexed.point) else {
+                        continue;
+                    };
+                    let row = vp.line;
+                    let col = vp.column.0;
+                    if row >= rows || col >= cols {
+                        continue;
+                    }
+                    let cell = indexed.cell;
+                    lines[row][col] = SnapshotCell {
+                        c: cell.c,
+                        zerowidth: cell.zerowidth().map(<[char]>::to_vec),
+                        fg: TerminalColor::from_alacritty(cell.fg, palette),
+                        bg: TerminalColor::from_alacritty(cell.bg, palette),
+                        flags: CellFlags::from_alacritty(cell.flags),
+                    };
+                }
+                for r in 0..rows {
+                    row_lines.push(Some(r as i32 - raw_display_offset as i32));
+                }
+                let cursor_vp = point_to_viewport(raw_display_offset, cursor_point);
+                let cursor = match cursor_vp {
+                    Some(vp) if vp.line < rows && vp.column.0 < cols => CursorState {
+                        col: vp.column.0,
+                        row: vp.line,
+                        shape: cursor_shape,
+                        visible: cursor_visible_flag,
+                    },
+                    _ => CursorState {
+                        col: cursor_point.column.0.min(cols.saturating_sub(1)),
+                        row: rows.saturating_sub(1),
+                        shape: cursor_shape,
+                        visible: false,
+                    },
+                };
+                (raw_display_offset, cursor)
             };
 
+            append_prompt_fold_markers(&command_blocks, &row_lines, &mut fold_markers);
             let selection = content.selection.map(SelectionBounds::from);
             (
                 cols,
@@ -369,6 +725,9 @@ impl TerminalEngine {
                 cursor,
                 selection,
                 mode,
+                command_blocks,
+                row_lines,
+                fold_markers,
             )
         };
 
@@ -386,6 +745,9 @@ impl TerminalEngine {
             app_cursor_mode: mode.contains(TermMode::APP_CURSOR),
             generation,
             working_dir,
+            command_blocks,
+            row_lines,
+            fold_markers,
             lines,
         }
     }
@@ -396,13 +758,217 @@ impl TerminalEngine {
     }
 }
 
-fn clamp_viewport_to_point(term: &Term<EngineEventProxy>, row: usize, col: usize) -> Point {
-    let clamped_row = row.min(term.screen_lines().saturating_sub(1));
-    let clamped_col = col.min(term.columns().saturating_sub(1));
-    viewport_to_point(
-        term.grid().display_offset(),
-        Point::new(clamped_row, Column(clamped_col)),
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisualRow {
+    GridLine(i32),
+    FoldSummary {
+        block_id: u64,
+        start_line: i32,
+        hidden_lines: usize,
+    },
+}
+
+fn build_visual_rows(
+    blocks: &[CommandBlock],
+    history_size: usize,
+    rows: usize,
+    cursor_line: i32,
+    alt_screen: bool,
+) -> (Vec<VisualRow>, bool) {
+    let top_line = -(history_size as i32);
+    let bottom_line = (rows as i32) - 1;
+    let total = (bottom_line - top_line + 1).max(0) as usize;
+
+    if alt_screen || !blocks.iter().any(|b| b.folded) {
+        let mut out = Vec::with_capacity(total);
+        for line in top_line..=bottom_line {
+            out.push(VisualRow::GridLine(line));
+        }
+        return (out, false);
+    }
+
+    let mut folds: Vec<(i32, i32, u64, usize)> = Vec::new();
+    for block in blocks {
+        if !block.folded {
+            continue;
+        }
+        let Some((raw_start, raw_end)) = block.output_range() else {
+            continue;
+        };
+        if cursor_line >= raw_start && cursor_line <= raw_end {
+            continue;
+        }
+        let start = raw_start.max(top_line);
+        let end = raw_end.min(bottom_line);
+        if start <= end {
+            folds.push((start, end, block.id, block.output_line_count()));
+        }
+    }
+    if folds.is_empty() {
+        let mut out = Vec::with_capacity(total);
+        for line in top_line..=bottom_line {
+            out.push(VisualRow::GridLine(line));
+        }
+        return (out, false);
+    }
+
+    folds.sort_by_key(|f| (f.0, f.2));
+
+    let mut visual_rows = Vec::with_capacity(total);
+    let mut next_line = top_line;
+    for (start, end, block_id, hidden_lines) in folds {
+        if start < next_line {
+            continue;
+        }
+        while next_line < start {
+            visual_rows.push(VisualRow::GridLine(next_line));
+            next_line += 1;
+        }
+        visual_rows.push(VisualRow::FoldSummary {
+            block_id,
+            start_line: start,
+            hidden_lines,
+        });
+        next_line = end + 1;
+    }
+    while next_line <= bottom_line {
+        visual_rows.push(VisualRow::GridLine(next_line));
+        next_line += 1;
+    }
+
+    (visual_rows, true)
+}
+
+fn compute_viewport_window(
+    visual_len: usize,
+    rows: usize,
+    display_offset: usize,
+) -> (usize, usize, usize) {
+    let max_scroll = visual_len.saturating_sub(rows);
+    let eff_offset = display_offset.min(max_scroll);
+    let start = max_scroll - eff_offset;
+    let end = (start + rows).min(visual_len);
+    (start, end, eff_offset)
+}
+
+fn append_prompt_fold_markers(
+    blocks: &[CommandBlock],
+    row_lines: &[Option<i32>],
+    markers: &mut Vec<ViewportFoldMarker>,
+) {
+    for block in blocks {
+        if !block.is_foldable() {
+            continue;
+        }
+        if let Some(vp_row) = row_lines
+            .iter()
+            .position(|mapped| *mapped == Some(block.prompt_line))
+        {
+            markers.push(ViewportFoldMarker {
+                viewport_row: vp_row,
+                block_id: block.id,
+                folded: block.folded,
+                hidden_lines: block.output_line_count(),
+                is_summary_row: false,
+            });
+        }
+    }
+}
+
+fn extract_command_preview(
+    term: &Term<EngineEventProxy>,
+    start_line: i32,
+    start_col: usize,
+    end_line: i32,
+    end_col: usize,
+) -> String {
+    let min_line = -(term.history_size() as i32);
+    let max_line = (term.screen_lines() as i32) - 1;
+    let cols = term.columns();
+    if cols == 0 || start_line > end_line {
+        return String::new();
+    }
+
+    let s_line = start_line.clamp(min_line, max_line);
+    let e_line = end_line.clamp(min_line, max_line);
+    if s_line > e_line {
+        return String::new();
+    }
+
+    let grid = term.grid();
+    let mut parts = Vec::new();
+    for line in s_line..=e_line {
+        let col_from = if line == start_line {
+            start_col.min(cols)
+        } else {
+            0
+        };
+        let col_to = if line == end_line {
+            end_col.min(cols)
+        } else {
+            cols
+        };
+        if col_from >= col_to {
+            continue;
+        }
+        let grid_row = &grid[Line(line)];
+        let mut row_text = String::with_capacity(col_to - col_from);
+        for col in col_from..col_to {
+            let cell = &grid_row[Column(col)];
+            if cell.flags.contains(AlacrittyCellFlags::WIDE_CHAR_SPACER)
+                || cell
+                    .flags
+                    .contains(AlacrittyCellFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            row_text.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &ch in zw {
+                    row_text.push(ch);
+                }
+            }
+        }
+        let trimmed = row_text.trim_end();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+
+    parts.join(" ").trim().to_owned()
+}
+
+fn clamp_viewport_to_point(
+    term: &Term<EngineEventProxy>,
+    blocks: &[CommandBlock],
+    row: usize,
+    col: usize,
+) -> Point {
+    let rows = term.screen_lines();
+    let cols = term.columns();
+    let clamped_row = row.min(rows.saturating_sub(1));
+    let clamped_col = col.min(cols.saturating_sub(1));
+    let display_offset = term.grid().display_offset();
+    let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+
+    if !alt_screen && blocks.iter().any(|b| b.folded) {
+        let cursor_line = term.grid().cursor.point.line.0;
+        let (visual_rows, has_active_folds) =
+            build_visual_rows(blocks, term.history_size(), rows, cursor_line, false);
+        if has_active_folds {
+            let (window_start, _, _) =
+                compute_viewport_window(visual_rows.len(), rows, display_offset);
+            return match visual_rows.get(window_start + clamped_row) {
+                Some(VisualRow::GridLine(line)) => Point::new(Line(*line), Column(clamped_col)),
+                Some(VisualRow::FoldSummary { start_line, .. }) => {
+                    Point::new(Line(*start_line), Column(0))
+                }
+                None => Point::new(Line((rows.saturating_sub(1)) as i32), Column(clamped_col)),
+            };
+        }
+    }
+
+    viewport_to_point(display_offset, Point::new(clamped_row, Column(clamped_col)))
 }
 
 #[cfg(test)]
@@ -638,5 +1204,109 @@ mod tests {
         engine.feed_bytes(b"\x1b[?1049l");
         assert!(!engine.is_alt_screen());
         assert!(!engine.snapshot().is_alt_screen());
+    }
+
+    #[test]
+    fn osc133_command_block_lifecycle_folding_cursor_and_selection_integrity() {
+        let engine = make_engine(40, 14);
+        let stream = concat!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07seq 1 6\r\n",
+            "\x1b]133;C\x07",
+            "out-1\r\nout-2\r\nout-3\r\nout-4\r\nout-5\r\nout-6\r\n",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;A\x07$ \x1b]133;B\x07check-err\r\n",
+            "\x1b]133;C\x07",
+            "ERR-alpha\r\nERR-beta\r\n",
+            "\x1b]133;D;2\x07",
+            "\x1b]133;A\x07$ ",
+        );
+        engine.feed_bytes(stream.as_bytes());
+
+        let blocks = engine.command_blocks();
+        assert_eq!(blocks.len(), 2);
+        let cmd1 = &blocks[0];
+        let cmd2 = &blocks[1];
+        assert_eq!(cmd1.command_preview, "seq 1 6");
+        assert_eq!(cmd1.exit_code, Some(0));
+        assert_eq!(cmd1.output_line_count(), 6);
+        assert!(cmd1.is_foldable());
+
+        assert_eq!(cmd2.command_preview, "check-err");
+        assert_eq!(cmd2.exit_code, Some(2));
+        assert_eq!(cmd2.output_line_count(), 2);
+
+        let snap_unfolded = engine.snapshot();
+        assert_eq!(snap_unfolded.cursor.row, 10);
+        assert_eq!(snap_unfolded.cursor.col, 2);
+        assert_eq!(snap_unfolded.line_text(9).as_deref(), Some("ERR-beta"));
+
+        // Fold cmd1: 6 output lines collapse into 1 summary row (net -5 rows).
+        assert!(engine.toggle_fold_block(cmd1.id));
+        let snap_folded = engine.snapshot();
+        assert_eq!(snap_folded.line_text(0).as_deref(), Some("$ seq 1 6"));
+        assert_eq!(
+            snap_folded.line_text(1).as_deref(),
+            Some("▶ [folded 6 lines]")
+        );
+        assert_eq!(snap_folded.summary_block_at_row(1), Some(cmd1.id));
+        assert_eq!(snap_folded.line_text(2).as_deref(), Some("$ check-err"));
+        assert_eq!(snap_folded.line_text(3).as_deref(), Some("ERR-alpha"));
+        assert_eq!(snap_folded.line_text(4).as_deref(), Some("ERR-beta"));
+        assert_eq!(snap_folded.line_text(5).as_deref(), Some("$"));
+        assert_eq!(snap_folded.cursor.row, 5);
+        assert_eq!(snap_folded.cursor.col, 2);
+        assert!(snap_folded.cursor.visible);
+
+        // Select "alpha" on folded viewport row 3 (`ERR-alpha`), cols 4..=8.
+        engine.start_selection(3, 4, SelectionKind::Normal, CellSide::Left);
+        engine.update_selection(3, 8, CellSide::Right);
+        assert_eq!(engine.selected_text().as_deref(), Some("alpha"));
+        let sel_folded = engine.snapshot();
+        assert!(sel_folded.is_cell_selected(3, 4));
+        assert!(sel_folded.is_cell_selected(3, 8));
+        assert!(!sel_folded.is_cell_selected(3, 3));
+
+        // Unfold cmd1: selection stays bound to `ERR-alpha` (now at row 8), never corrupting coords.
+        assert!(engine.toggle_fold_block(cmd1.id));
+        assert_eq!(engine.selected_text().as_deref(), Some("alpha"));
+        let sel_reexpanded = engine.snapshot();
+        assert_eq!(sel_reexpanded.cursor.row, 10);
+        assert!(sel_reexpanded.is_cell_selected(8, 4));
+        assert!(sel_reexpanded.is_cell_selected(8, 8));
+        assert!(!sel_reexpanded.is_cell_selected(3, 4));
+    }
+
+    #[test]
+    fn osc133_scroll_to_line_and_jump_to_block_auto_unfolds() {
+        let config = TerminalConfig::new(TerminalSize::new(40, 6)).with_scrollback(200);
+        let engine = TerminalEngine::new(config);
+
+        let mut stream = String::new();
+        stream.push_str("\x1b]133;A\x07$ \x1b]133;B\x07first-cmd\r\n\x1b]133;C\x07f1\r\nf2\r\nf3\r\n\x1b]133;D;0\x07");
+        for i in 2..=12 {
+            stream.push_str(&format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07cmd-{i}\r\n\x1b]133;C\x07line-{i}\r\n\x1b]133;D;0\x07"
+            ));
+        }
+        engine.feed_bytes(stream.as_bytes());
+
+        let blocks = engine.command_blocks();
+        assert_eq!(blocks.len(), 12);
+        let first = &blocks[0];
+        assert!(first.prompt_line < 0);
+        assert_eq!(first.output_line_count(), 3);
+
+        // Fold first command, then jump to it: must unfold and bring `first-cmd` to row 0.
+        assert!(engine.toggle_fold_block(first.id));
+        assert!(engine.command_blocks()[0].folded);
+
+        assert!(engine.jump_to_block(first.id));
+        let updated_first = &engine.command_blocks()[0];
+        assert!(!updated_first.folded);
+        assert!(engine.display_offset() > 0);
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.line_text(0).as_deref(), Some("$ first-cmd"));
+        assert_eq!(snap.line_text(1).as_deref(), Some("f1"));
     }
 }

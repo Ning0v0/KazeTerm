@@ -40,6 +40,7 @@ pub use workspace::{
         ALL_PANEL_DESCRIPTORS, PanelDescriptor, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore,
         default_dock_area_state,
     },
+    outline_panel::{HistoryOutlinePanel, OutlineSnapshot},
     rank_palette_entries,
     remote_edit::{
         DEFAULT_DEBOUNCE, LocalFileOpener, RemoteEditManager, RemoteEditSnapshot, RemoteEditStatus,

@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M5 Complete (Smart Autocomplete, Persistent `redb` History/Snippets, Right-Dock `SnippetsPanel`, Status-Bar `AC: ON`/`AC: OFF` Toggle & M5 DoD Integration Suite verified) -> Ready for M6
+* **Current Stage**: M5-A Complete (`OSC 133` command boundaries, output folding, & Right-dock `HistoryOutlinePanel` verified) -> Ready for M5-B (remote metrics sparklines) or M6
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -44,7 +44,7 @@
 
 ## M5: WindTerm Smart Productivity Features
 
-* [ ] Implement OSC 133 command boundary tracking in `crates/term-engine`, enabling collapsible command output blocks and right-side History Outline jump-to-line navigation.
+* [x] Implement OSC 133 command boundary tracking in `crates/term-engine`, enabling collapsible command output blocks and right-side History Outline jump-to-line navigation.
 * [x] Implement offline command dictionary loading (TOML/JSON) in `crates/intelligence`, integrating command history and cached remote paths into a cursor-anchored low-latency autocomplete popup in `crates/ui`.
 * [x] Add persistent `SnippetStore` with `{{var:default}}` template expansion, Right-dock `Snippets` & `History` panel (`PANEL_QUICK_BAR`), status-bar `AC: ON`/`AC: OFF` toggle, and M5 DoD full-stack integration test suite (`crates/ui/tests/m5_intelligence_dod.rs`).
 * [ ] Implement background remote resource monitoring via `exec_oneshot` polling `/proc/stat`, `/proc/meminfo`, and `/proc/net/dev` every 2 seconds (with macOS/BSD fallback commands), rendering live status-bar sparklines. *(deferred for post-M5/M6 polish)*
@@ -442,4 +442,26 @@
 * **Readiness Notes for M6**:
   * `SessionTransport` trait in `crates/core-types` and `protocol` module layout are ready for `SerialTransport` and `TelnetTransport` (plus Zmodem/Expect/asciinema recording and 6-target packaging in M6).
   * Remaining unimplemented M5 stretch items (`OSC 133` + `OutlinePanel`, background remote resource monitoring sparklines, bottom multi-line broadcast `Sender`, Regex keyword highlighting) remain unchecked above and can be scheduled independently post-M5 or alongside M6 polish.
-  * Next task: Start **M6 Task 1** — Implement `SerialTransport` and `TelnetTransport` in `crates/protocol`.
+  * Next task: Proceed with M5-A (`OSC 133` + `HistoryOutlinePanel`) or start M6.
+
+### 2026-12-04 — M5-A: `OSC 133` Command Boundaries, Output Folding & Right-Dock `HistoryOutlinePanel`
+* **`crates/term-engine/src/osc133.rs`** (`crates/term-engine/src/lib.rs`):
+  * Implemented streaming byte-level `Osc133Tracker` (`scan_next_event`, `feed_bytes`, `parse_osc133_payload`, `MAX_OSC133_PAYLOAD_BYTES = 8 KiB`) supporting `BEL` (`\x07`) and `ST` (`\x1b\\`) terminators across arbitrary chunk splits, `133;A`/`B`/`C`/`D` & `D;<exit_code>` parsing (ignoring extra `;key=val` metadata), and clean recovery after malformed/oversized payloads.
+  * Implemented bounded `CommandBlockIndex` (`MAX_COMMAND_BLOCKS = 2_000`) and `CommandBlock` (`output_line_count`, `is_foldable`, `is_running`, `output_range`).
+  * Added unit tests `parses_osc133_abcd_bel_st_exit_codes_and_extra_params` and `handles_1byte_split_chunks_and_8kib_overflow_recovery`.
+* **Fold-Aware `TerminalEngine` & `TerminalSnapshot` (`crates/term-engine/src/engine.rs`, `crates/term-engine/src/snapshot.rs`)**:
+  * Interleaved `Osc133Tracker` into `TerminalEngine::feed_bytes` (strict lock ordering `parser -> term -> blocks`) extracting `command_preview` between `B` and `C`, tracking scrollback shifts cleanly on history growth & `resize`, and exposing `command_blocks`, `has_command_blocks`, `command_blocks_generation`, `toggle_fold_block`, `set_block_folded`, `set_all_blocks_folded`, `scroll_to_line`, `jump_to_block`, and `viewport_fold_markers`.
+  * Added `ViewportFoldMarker`, `TerminalSnapshot::{row_lines, command_blocks, fold_markers}`, `SelectionBounds::contains_grid_cell`, `TerminalSnapshot::row_grid_line`, `TerminalSnapshot::is_cell_selected`, and `TerminalSnapshot::summary_block_at_row` so collapsed output blocks render `"▶ [folded N lines]"` while keeping live cursor coordinates and non-folded selection ranges completely accurate.
+  * Added unit tests `osc133_command_block_lifecycle_folding_cursor_and_selection_integrity` and `osc133_scroll_to_line_and_jump_to_block_auto_unfolds` (`15/15` `term-engine` tests passing).
+* **Fold Painting, Terminal Gutter & Right-Dock `HistoryOutlinePanel` (`crates/ui`)**:
+  * Added `coalesce_row_backgrounds_for_line` in `crates/ui/src/terminal_palette.rs` and wired fold-aware background/selection painting, click-summary-row-to-unfold, and compact right-edge fold gutter chips (`▶ N` / `▼`) in `crates/ui/src/terminal_view.rs`.
+  * Added `WorkspaceView::{active_terminal_engine, jump_active_terminal_to_block, toggle_active_terminal_fold_block, set_active_terminal_all_folded}` in `crates/ui/src/workspace/mod.rs`.
+  * Implemented `HistoryOutlinePanel` and `OutlineSnapshot` in `crates/ui/src/workspace/outline_panel.rs` registered onto existing `PANEL_OUTLINE` (`"kazeterm.outline"`) in `crates/ui/src/workspace/panels.rs` (exported in `crates/ui/src/lib.rs`) with status badges (`✓`, `✗ <code>`, `●`), per-block fold toggles, `Fold` / `Expand` header controls, and click-to-jump navigation; verified by `outline_snapshot_syncs_blocks_folds_and_jumps_on_live_engine`.
+* **Verification Gates Passed**:
+  * `cargo fmt --all -- --check`: passed (`exit 0`).
+  * `cargo clippy --workspace --all-targets -- -D warnings`: passed (`exit 0`).
+  * `cargo test --workspace`: exited `0` — `131` passed (`15` `core-types`, `1` `desktop`, `10` `intelligence`, `19` `protocol`, `15` `term-engine`, `44` `ui` unit tests, `2` `m2_vault_ssh_e2e`, `2` `m3_workspace_dod`, `1` `m4_sftp_dod`, `4` `m5_intelligence_dod`, `2` `throughput_and_interrupt`, `16` `vault`), `0` failed, `1` ignored (`stress_100mb_ansi_throughput_and_scrollback_cap`).
+  * `bash scripts/ci/pure-rust-policy.sh` (`3078` entries across 6 targets) & `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm` (`darwin`): passed.
+  * `cargo run -p desktop -- --smoke-check`: exited `0` (`KazeTerm 0.1.0`).
+  * Workspace DAG check: `DAG_LAYER012_CLEAN`, `DAG_PROTOCOL_CLEAN`, and `cargo tree -p ui -e normal --depth 1` confirms zero `russh`/`russh-sftp` in `ui` normal `[dependencies]`.
+  * Next task: **M5-B** (background remote resource monitoring sparklines in status bar) or **M5-C** (multi-line Sender & Regex keyword highlighting).
