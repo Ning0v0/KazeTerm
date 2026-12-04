@@ -26,8 +26,8 @@ use protocol::SshTransport;
 use vault::VaultStore;
 
 pub use self::command_palette::{
-    CommandPaletteOverlay, PaletteEntry, PaletteEntryKind, PaletteMode, fuzzy_match_score,
-    rank_palette_entries,
+    CommandPaletteOverlay, ImportSource, PaletteEntry, PaletteEntryKind, PaletteMode,
+    fuzzy_match_score, rank_palette_entries,
 };
 use self::command_palette::{
     build_command_and_theme_entries, build_open_tab_entries, build_session_entries,
@@ -645,6 +645,10 @@ impl WorkspaceView {
                 self.set_theme(theme_id, cx);
                 self.close_command_palette(window, cx);
             }
+            PaletteEntryKind::Import(source) => {
+                self.close_command_palette(window, cx);
+                self.trigger_import(source, window, cx);
+            }
             PaletteEntryKind::OpenTab { session_id, .. } => {
                 self.close_command_palette(window, cx);
                 self.activate_terminal_tab(session_id, window, cx);
@@ -654,6 +658,43 @@ impl WorkspaceView {
                 let _ = self.launch_session(session_id, window, cx);
             }
         }
+    }
+
+    /// Reveal the Left dock `Sessions` panel and invoke the requested external session importer.
+    pub fn trigger_import(
+        &mut self,
+        source: ImportSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dock_area.read(cx).is_dock_open(DockPlacement::Left) {
+            self.dock_area.update(cx, |area, cx| {
+                area.toggle_dock(DockPlacement::Left, window, cx);
+            });
+        }
+
+        let session_panel = {
+            let area = self.dock_area.read(cx);
+            area.layout(DockPlacement::Left).and_then(|tree| {
+                tree.panels().find_map(|pid| {
+                    area.panel(pid)
+                        .and_then(|pv| pv.view().downcast::<SessionManagerPanel>().ok())
+                })
+            })
+        };
+
+        if let Some(panel) = session_panel {
+            let pid = PanelId::from(panel.entity_id());
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(pid, window, cx);
+            });
+            panel.update(cx, |p, cx| match source {
+                ImportSource::OpenSsh => p.import_openssh_action(cx),
+                ImportSource::Putty => p.prompt_import_putty(cx),
+                ImportSource::Xshell => p.prompt_import_xshell(cx),
+            });
+        }
+        cx.notify();
     }
 }
 

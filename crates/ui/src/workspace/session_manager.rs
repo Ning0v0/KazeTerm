@@ -1,7 +1,7 @@
 //! Live Left-dock Session Manager backed by [`vault::VaultStore`].
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use core_types::{
@@ -10,8 +10,8 @@ use core_types::{
 };
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Global, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    Global, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -21,7 +21,8 @@ use gpui_kit::{
     div, px,
 };
 use vault::{
-    FolderNode, SessionTree, VaultStatus, VaultStore, format_folder_path, parse_folder_path,
+    FolderNode, ImportReport, SessionTree, VaultStatus, VaultStore, format_folder_path,
+    parse_folder_path,
 };
 
 use crate::workspace::WorkspaceView;
@@ -149,6 +150,24 @@ pub fn build_session_rows(
             .map(|profile| SessionTreeRow::Session { profile, depth: 0 })
             .collect())
     }
+}
+
+fn format_import_report_banner(source: &str, report: &ImportReport, path: &Path) -> String {
+    let mut msg = format!(
+        "Imported {} {source} session(s) from {}",
+        report.imported_sessions.len(),
+        path.display()
+    );
+    if !report.skipped_patterns.is_empty() {
+        msg.push_str(&format!(
+            ", skipped {} pattern(s)",
+            report.skipped_patterns.len()
+        ));
+    }
+    if let Some(first_warn) = report.warnings.first() {
+        msg.push_str(&format!(" ({first_warn})"));
+    }
+    msg
 }
 
 /// Split a comma-separated tag input into trimmed, deduplicated tags.
@@ -959,6 +978,113 @@ impl SessionManagerPanel {
         cx.notify();
     }
 
+    /// Trigger default OpenSSH `~/.ssh/config` import directly.
+    pub fn import_openssh_action(&mut self, cx: &mut Context<Self>) {
+        self.import_openssh_config(cx);
+    }
+
+    /// Open a native file picker to import one or more PuTTY `.reg` session exports.
+    pub fn prompt_import_putty(&mut self, cx: &mut Context<Self>) {
+        if self.vault_store().is_err() {
+            self.set_error_notice("Session vault is unavailable.");
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select PuTTY .reg export file(s)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                panel.import_selected_paths("PuTTY", &paths, false, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Open a native file/folder picker to import Xshell `.xsh` files or session directories.
+    pub fn prompt_import_xshell(&mut self, cx: &mut Context<Self>) {
+        if self.vault_store().is_err() {
+            self.set_error_notice("Session vault is unavailable.");
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Select Xshell .xsh file(s) or folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                panel.import_selected_paths("Xshell", &paths, true, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn import_selected_paths(
+        &mut self,
+        source_label: &str,
+        paths: &[PathBuf],
+        allow_directories: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(store) = self.vault_store().map(Arc::clone) else {
+            return;
+        };
+
+        let mut total_imported = 0usize;
+        let mut total_skipped = 0usize;
+        let mut warnings = Vec::new();
+        let mut errors = Vec::new();
+
+        for path in paths {
+            let res = if !allow_directories {
+                store.import_putty_reg_file(path, Some("PuTTY"))
+            } else if path.is_dir() {
+                store.import_xshell_dir(path, Some("Xshell"))
+            } else {
+                store.import_xshell_file(path, Some("Xshell"))
+            };
+
+            match res {
+                Ok(report) => {
+                    total_imported += report.imported_sessions.len();
+                    total_skipped += report.skipped_patterns.len();
+                    warnings.extend(report.warnings);
+                }
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+
+        self.refresh_data(cx);
+
+        if total_imported == 0 && !errors.is_empty() {
+            self.set_error_notice(format!("{source_label} import failed: {}", errors[0]));
+        } else {
+            let mut summary = format!("Imported {total_imported} {source_label} session(s)");
+            if total_skipped > 0 {
+                summary.push_str(&format!(", skipped {total_skipped} template(s)"));
+            }
+            if let Some(first_warn) = warnings.first() {
+                summary.push_str(&format!(" ({first_warn})"));
+            } else if let Some(first_err) = errors.first() {
+                summary.push_str(&format!(" (error: {first_err})"));
+            }
+            self.set_info_notice(summary);
+        }
+        cx.notify();
+    }
+
     fn import_openssh_config(&mut self, cx: &mut Context<Self>) {
         let Some(config_path) = default_openssh_config_path() else {
             self.set_error_notice("Could not locate HOME directory for ~/.ssh/config.");
@@ -971,21 +1097,11 @@ impl SessionManagerPanel {
         match store.import_openssh_config_file(&config_path, Some("OpenSSH")) {
             Ok(report) => {
                 self.refresh_data(cx);
-                let mut msg = format!(
-                    "Imported {} SSH session(s) from {}",
-                    report.imported_sessions.len(),
-                    config_path.display()
-                );
-                if !report.skipped_patterns.is_empty() {
-                    msg.push_str(&format!(
-                        ", skipped {} wildcard(s)",
-                        report.skipped_patterns.len()
-                    ));
-                }
-                if let Some(first_warn) = report.warnings.first() {
-                    msg.push_str(&format!(" ({first_warn})"));
-                }
-                self.set_info_notice(msg);
+                self.set_info_notice(format_import_report_banner(
+                    "OpenSSH",
+                    &report,
+                    &config_path,
+                ));
             }
             Err(err) => {
                 self.set_error_notice(format!(
@@ -1120,6 +1236,24 @@ impl SessionManagerPanel {
                             .label("Import SSH")
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.import_openssh_config(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sessions-import-putty")
+                            .xsmall()
+                            .ghost()
+                            .label("PuTTY")
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.prompt_import_putty(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sessions-import-xshell")
+                            .xsmall()
+                            .ghost()
+                            .label("Xshell")
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.prompt_import_xshell(cx);
                             })),
                     ),
             )

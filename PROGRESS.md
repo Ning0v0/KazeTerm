@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M3 in progress (Tasks 1–4 complete: 5-region IDE Dock workspace, multi-theme engine, tab group coloring, pane splits, integrated TitleBar, live `VaultStore` Session Manager, customizable keybindings, and fuzzy Command Palette)
+* **Current Stage**: M3 Complete (Tasks 1–5 verified: 5-region IDE Dock workspace, multi-theme engine, live `VaultStore` Session Manager, customizable keybindings + fuzzy Command Palette, OpenSSH/PuTTY/Xshell importers, and M3 DoD multi-session/persistence suite) -> Ready for M4 Task 1
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -33,7 +33,7 @@
 * [x] Implement tab group coloring, nested multi-pane splitting, frameless titlebar, and built-in themes (Dark / Light / Dracula / OneDark).
 * [x] Implement the left Session Manager tree panel (add/edit/drag categorization/live filter search) and double-click to connect.
 * [x] Implement a global keybinding dispatcher (supporting export/customization) and Command Palette.
-* [ ] Add PuTTY and Xshell configuration importers.
+* [x] Add PuTTY and Xshell configuration importers.
 
 ## M4: Multiplexed SFTP, Auto-cd Tracking & Live Remote Editing
 
@@ -303,3 +303,19 @@
   * Wired all 14 workspace `.on_action` handlers on `WorkspaceView`, implemented `close_active_terminal`, `activate_terminal_tab`, `focus_session_search`, `lock_vault`, `open_command_palette`, `close_command_palette`, `execute_command`, and `execute_palette_entry`; updated `TitleBar` with a clickable `Palette <shortcut>` button and live `ActiveKeybindings` quit hint; updated `run_desktop_app()` to load & bind `KeybindingStore`.
 * Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`89` non-ignored tests passing including `7` new tests in `crates/ui`: `4` in `keybindings::tests` covering OS default validity/conflict-freedom, store round-trip/fallback, export/import & invalid keystroke rejection, and reordered-modifier conflict detection, plus `3` in `command_palette::tests` covering fuzzy ranking, multi-token/case-insensitive matching, and category/session/theme filtering; `1` explicit `#[ignore]` 100 MiB stress test), `bash scripts/ci/pure-rust-policy.sh` (`3056` target-crate entries), `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
 * Next task (**M3 Task 5**): Add PuTTY and Xshell configuration importers in `crates/vault` (plus Session Manager UI wiring and multi-tab readiness verification to close out M3).
+
+### 2026-12-04 — M3 Task 5: PuTTY & Xshell Importers, M3 DoD Suite & Milestone 3 Closeout (`crates/vault`, `crates/ui`)
+* Strict Layer 1 purity & zero new dependencies: both importers are implemented in 100% pure Rust inside `crates/vault` (zero external XML/INI crates or C-sys deps; `cargo tree -p vault --depth 1 -e normal` unchanged), `core-types`..`intelligence` remain free of `gpui*`, `ui` normal `[dependencies]` remain free of direct `russh`, `apps/desktop -- --smoke-check` remains disk-free, and `unsafe_code = "deny"` is preserved.
+* PuTTY `.reg` importer (`crates/vault/src/putty_import.rs`, re-exported from `crates/vault/src/lib.rs`):
+  * Added shared `decode_config_text` supporting UTF-8 (with optional BOM) and UTF-16LE/BE (BOM or BOM-less `regedit /e` exports) plus Windows Registry line-continuation joining.
+  * Exposed `PuttyParseResult`, `parse_putty_reg(bytes, target_folder)`, `VaultStore::import_putty_reg`, and `VaultStore::import_putty_reg_file`. Decodes `%XX`-encoded session names, skips `"Default Settings"` into `skipped_patterns`, maps `HostName` (`user@host`), `UserName`, hex `dword:` `PortNumber`, `Protocol` (`ssh`/`telnet`/`serial`), `PublicKeyFile`, `AgentFwd`, `PingIntervalSecs`, and `PortForwardings` (`L`/`R`/`4D`/`D`) atomically into `VaultStore`.
+* Xshell `.xsh` & directory importer (`crates/vault/src/xshell_import.rs`, re-exported from `crates/vault/src/lib.rs`):
+  * Exposed `XshellParseResult`, `parse_xshell_xsh`, `VaultStore::import_xshell_file`, and `VaultStore::import_xshell_dir` (recursive sorted scan mirroring Xshell subfolders into KazeTerm's `SessionTree`).
+  * Maps `[CONNECTION]`, `[CONNECTION:AUTHENTICATION]`, `[CONNECTION:SSH]`, `[CONNECTION:KEEPALIVE]`, and `[CONNECTION:SSH:TUNNELING]` (`Local`/`Remote`/`SOCKS`), while strictly ignoring any saved Xshell `Password` field and emitting a non-fatal warning prompting users to re-enter credentials in KazeTerm's encrypted vault.
+* UI & Command Palette wiring (`crates/ui/src/workspace/session_manager.rs`, `command_palette.rs`, `mod.rs`, `lib.rs`):
+  * Added `PuTTY` and `Xshell` toolbar buttons in `SessionManagerPanel` backed by GPUI `cx.prompt_for_paths(PathPromptOptions { ... })` plus `ImportSource::{OpenSsh, Putty, Xshell}` entries (`Import: OpenSSH Config`, `Import: PuTTY Sessions (.reg)`, `Import: Xshell Sessions (.xsh / folder)`) inside `CommandPaletteOverlay` -> `WorkspaceView::trigger_import`.
+* M3 DoD integration suite (`crates/ui/tests/m3_workspace_dod.rs`, 2 tests):
+  * `m3_full_workspace_restart_persistence_round_trip`: persists and reloads `WorkspaceLayoutStore` (`layout.json`), `AppSettingsStore` (`settings.json`), `KeybindingStore` (`keybindings.json`), and `VaultStore` (`vault.redb` with OpenSSH + UTF-16LE PuTTY + nested Xshell directory imports and encrypted secrets), verifying intact state and `rank_palette_entries` lookup across restart.
+  * `m3_twelve_simultaneous_live_sessions_switching_and_frame_latency`: runs 12 concurrent in-memory `russh::server`-backed `SshTransport` + `TerminalEngine` sessions over `tokio::io::duplex` with ANSI TrueColor streaming, switches cleanly across all 12 sessions for 120 switches (`OneDark` -> `Dracula` mid-run) with observed **P99 frame-prep latency = 451.542µs (max = 517.208µs)** (`< 8ms` budget), and verifies all 12 handlers disconnect cleanly on close.
+* Verification gates passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`95` non-ignored tests passing including `4` new `vault` importer tests and `2` M3 DoD integration tests; `1` explicit `#[ignore]` 100 MiB stress test), `bash scripts/ci/pure-rust-policy.sh` (`3056` target-crate entries), `cargo build -p desktop && bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.0`), and DAG isolation checks.
+* Next milestone (**M4 Task 1**): Wrap `russh-sftp` in `crates/protocol` to implement `core_types::SftpClient`, reusing `SshTransport::active_handle()` (`SftpExplorerPanel` / `TransferQueuePanel` already reserve `kazeterm.sftp` and `kazeterm.transfers` inside `layout.rs` / `panels.rs`, and `TerminalPanel::session_id()` provides the active session binding for OSC 7 directory follow).

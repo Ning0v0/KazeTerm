@@ -26,8 +26,8 @@ pub use theme::{
     apply_theme,
 };
 pub use workspace::{
-    CommandPaletteOverlay, PaletteEntry, PaletteEntryKind, PaletteMode, WorkspaceView,
-    fuzzy_match_score,
+    CommandPaletteOverlay, ImportSource, PaletteEntry, PaletteEntryKind, PaletteMode,
+    WorkspaceView, fuzzy_match_score,
     layout::{
         ALL_PANEL_DESCRIPTORS, PanelDescriptor, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore,
         default_dock_area_state,

@@ -2,13 +2,17 @@
 
 pub mod crypto;
 pub mod openssh_import;
+pub mod putty_import;
 pub mod sessions;
 pub mod store;
+pub mod xshell_import;
 
 pub use crypto::KdfParams;
 pub use openssh_import::{ImportReport, OpenSshParseResult, parse_openssh_config};
+pub use putty_import::{PuttyParseResult, parse_putty_reg};
 pub use sessions::{FolderNode, SessionTree, format_folder_path, parse_folder_path};
 pub use store::{VaultStatus, VaultStore};
+pub use xshell_import::{XshellParseResult, parse_xshell_xsh};
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).
 pub const LAYER: u8 = 1;

@@ -113,11 +113,44 @@ fn score_single_token(
     Some(score)
 }
 
+/// Supported external configuration importers surfaced in UI & Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportSource {
+    OpenSsh,
+    Putty,
+    Xshell,
+}
+
+impl ImportSource {
+    pub const ALL: [ImportSource; 3] = [
+        ImportSource::OpenSsh,
+        ImportSource::Putty,
+        ImportSource::Xshell,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::OpenSsh => "Import: OpenSSH Config",
+            Self::Putty => "Import: PuTTY Sessions (.reg)",
+            Self::Xshell => "Import: Xshell Sessions (.xsh / folder)",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::OpenSsh => "Parse ~/.ssh/config into encrypted VaultStore",
+            Self::Putty => "Import Windows Registry .reg PuTTY export",
+            Self::Xshell => "Import Xshell .xsh files or session folders",
+        }
+    }
+}
+
 /// Action discriminant for entries surfaced inside [`CommandPaletteOverlay`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteEntryKind {
     Command(CommandId),
     Theme(ThemeId),
+    Import(ImportSource),
     OpenTab {
         session_id: SessionId,
         title: String,
@@ -173,6 +206,19 @@ pub fn build_command_and_theme_entries(config: &KeybindingConfig) -> Vec<Palette
             subtitle: Some("Switch UI & Terminal Color Scheme".to_owned()),
             shortcut: None,
             search_haystack: format!("Theme Switch Color Scheme {label}"),
+        });
+    }
+
+    for source in ImportSource::ALL {
+        let title = source.title().to_owned();
+        let subtitle = source.subtitle().to_owned();
+        entries.push(PaletteEntry {
+            kind: PaletteEntryKind::Import(source),
+            category: "Import".to_owned(),
+            title: title.clone(),
+            subtitle: Some(subtitle.clone()),
+            shortcut: None,
+            search_haystack: format!("Import {title} {subtitle}"),
         });
     }
 
