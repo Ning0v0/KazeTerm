@@ -542,3 +542,15 @@
 * **CI follow-ups**: macOS matrix entries use `macos-26` for availability. `ctrl_c_interrupts_streaming_pty_promptly` is `cfg_attr(windows, ignore)` with an explicit reason, while remaining active on Unix. Windows PTY tests wait for and answer the startup `ESC[6n` before sending input and use a `15s` Windows timeout (`5s` on Unix) for slow hosted runners.
 * **Repository audit before public switch**: No tracked real private keys, `.env` files, `vault.redb`, `known_hosts` data files, or personal SSH config were found. The only private-key markers are fake placeholder strings in redaction tests (`crates/protocol/src/ssh.rs`, `crates/ui/tests/m2_vault_ssh_e2e.rs`). Repository visibility was switched from private to public.
 * **Verification after fixes**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`153` passed, `0` failed, `1` ignored), and `bash scripts/ci/pure-rust-policy.sh` all exited `0` locally.
+
+### 2026-12-05 — 6-Target GitHub Releases Pipeline & `v0.1.0-beta.1`
+* **Release profile (`Cargo.toml`)**: Added `[profile.release]` with `strip = true`, `lto = "thin"`, and `codegen-units = 1` for compact, fast release binaries.
+* **Release workflow (`.github/workflows/release.yml`)**:
+  * Triggers on tag push (`v*`) and `workflow_dispatch` (required `tag` input), with `permissions: contents: write`; checkout pins to the tag/input ref and derives `RELEASE_TAG` from it.
+  * `build-release` matrix covers all 6 proven targets: `macos-26` for both Apple targets, `windows-latest`/`windows-11-arm`, and `ubuntu-24.04`/`ubuntu-24.04-arm`, installing the same Linux GPUI system deps as `ci.yml`.
+  * Builds `--release --locked`, runs `check-binary-links.sh`, runs `--smoke-check` on native runners (`run_tests: true`), and packages tagged installers only (`KazeTerm-<tag>-macos-{arm64,x64}.dmg`, `-windows-{x64,arm64}.zip`, `-linux-{x64,arm64}.tar.gz`).
+  * macOS bundles `KazeTerm.app` with `Contents/Info.plist` (`CFBundleIdentifier = com.kazeterm.desktop`, `CFBundleName = KazeTerm`, `CFBundleShortVersionString = 0.1.0-beta.1`, `NSHighResolutionCapable = true`, executable `Contents/MacOS/kazeterm`), ad-hoc signs with `codesign --force --deep --sign -`, and creates a compressed UDZO DMG containing an `/Applications` symlink.
+  * Windows uses `Compress-Archive`; Linux uses `tar -czf`; each package is uploaded as a workflow artifact.
+  * `publish-release` downloads all 6 artifacts, writes `SHA256SUMS.txt`, and publishes via `softprops/action-gh-release@v2` with automatic pre-release detection (`-alpha`/`-beta`/`-rc`), M0–M5 notes, and the macOS `xattr -dr com.apple.quarantine` tip.
+* **No binaries in Git**: Installers are workflow artifacts and GitHub Release assets only; repository history contains only source/configuration.
+* **Verification**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`153` passed, `0` failed, `1` ignored), `bash scripts/ci/pure-rust-policy.sh`, YAML parse, and local macOS DMG/Linux tarball packaging smoke checks all passed.

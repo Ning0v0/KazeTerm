@@ -66,3 +66,9 @@ harfrust = { opt-level = 3 }
 resvg = { opt-level = 3 }
 taffy = { opt-level = 3 }
 vte = { opt-level = 3 }
+
+# Compact, fast release binaries: strip symbols, thin LTO, single codegen unit.
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
