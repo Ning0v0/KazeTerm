@@ -1,20 +1,20 @@
-//! Frameless integrated IDE titlebar built on `gpui-component`'s [`TitleBar`].
+//! Slim 36px frameless IDE titlebar for Direction A (Zed / Linear minimal).
 
 use core_types::TabColor;
+use gpui_kit::assets::IconName;
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Styled as _,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _,
     component::{
-        ActiveTheme as _, Sizable as _, TitleBar,
+        ActiveTheme as _, Icon, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         dock::DockPlacement,
     },
-    div,
-    prelude::FluentBuilder as _,
-    px,
+    div, px,
 };
 
 use crate::keybindings::{CommandId, display_shortcut};
-use crate::theme::ThemeId;
+use crate::theme::{RADIUS_INPUT, ThemeId};
 use crate::workspace::WorkspaceView;
 use crate::workspace::command_palette::PaletteMode;
 use crate::workspace::panels::{tab_color_label, tab_color_to_hsla};
@@ -29,6 +29,16 @@ pub struct TitleBarState {
     pub right_open: bool,
 }
 
+fn icon_button(
+    id: &'static str,
+    icon: IconName,
+    tooltip: impl Into<gpui_kit::SharedString>,
+    active: bool,
+) -> Button {
+    let btn = Button::new(id).xsmall().icon(icon).tooltip(tooltip);
+    if active { btn.secondary() } else { btn.ghost() }
+}
+
 /// Render the frameless integrated window titlebar with IDE workspace actions.
 pub fn render_workspace_titlebar(
     state: &TitleBarState,
@@ -38,153 +48,224 @@ pub fn render_workspace_titlebar(
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
     let border = theme.border;
+    let panel = theme.secondary;
+    let elevated = theme.muted;
+    let accent = theme.primary;
 
-    let color_label = format!("Color: {}", tab_color_label(state.active_tab_color));
-    let theme_label = format!("Theme: {}", state.active_theme.label());
-    let palette_label = format!(
-        "Palette {}",
-        display_shortcut(CommandId::OpenCommandPalette, cx)
-    );
-    let quit_hint = display_shortcut(CommandId::Quit, cx);
-    let tab_dot_color = state.active_tab_color.map(tab_color_to_hsla);
+    let tab_color_name = tab_color_label(state.active_tab_color);
+    let tab_dot = state
+        .active_tab_color
+        .map(tab_color_to_hsla)
+        .unwrap_or(muted);
+    let palette_label = display_shortcut(CommandId::OpenCommandPalette, cx);
+    let theme_label = state.active_theme.label();
 
-    let make_dock_toggle = |id: &'static str,
-                            label: &'static str,
-                            open: bool,
-                            placement: DockPlacement,
-                            cx: &mut Context<WorkspaceView>| {
-        let btn = Button::new(id).xsmall().label(label);
-        let btn = if open { btn.secondary() } else { btn.ghost() };
-        btn.on_click(cx.listener(move |this, _ev, window, cx| {
-            this.toggle_dock(placement, window, cx);
-        }))
-    };
-
-    TitleBar::new()
+    let left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .w(px(260.0))
+        .flex_shrink_0()
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .child(div().text_sm().text_color(fg).pr(px(4.0)).child("KazeTerm"))
+                .gap(px(8.0))
                 .child(
-                    Button::new("titlebar-new-tab")
-                        .xsmall()
-                        .primary()
-                        .label("+ New Tab")
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.new_local_terminal(window, cx);
-                        })),
+                    Icon::new(IconName::SquareTerminal)
+                        .size(px(15.0))
+                        .text_color(accent),
                 )
                 .child(
-                    Button::new("titlebar-split-right")
-                        .xsmall()
-                        .ghost()
-                        .label("Split Right")
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.split_active_terminal(
-                                gpui_kit::component::Placement::Right,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("titlebar-split-down")
-                        .xsmall()
-                        .ghost()
-                        .label("Split Down")
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.split_active_terminal(
-                                gpui_kit::component::Placement::Bottom,
-                                window,
-                                cx,
-                            );
-                        })),
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child("KazeTerm"),
                 ),
         )
         .child(
+            Button::new("titlebar-new-tab")
+                .xsmall()
+                .primary()
+                .icon(IconName::Plus)
+                .tooltip("New Tab")
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.new_local_terminal(window, cx);
+                })),
+        );
+
+    let center = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .justify_center()
+        .child(
             div()
+                .id("titlebar-command-pill")
+                .h(px(26.0))
+                .w_full()
+                .max_w(px(460.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .pr(px(6.0))
+                .gap(px(8.0))
+                .px(px(10.0))
+                .rounded(px(RADIUS_INPUT))
+                .border_1()
+                .border_color(border)
+                .bg(elevated)
+                .cursor_pointer()
+                .hover(|style| style.bg(panel).border_color(accent))
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.open_command_palette(PaletteMode::CommandSearch, window, cx);
+                }))
+                .child(Icon::new(IconName::Search).size(px(13.0)).text_color(muted))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .when_some(tab_dot_color, |this, dot| {
-                            this.child(div().size(px(8.0)).rounded_full().bg(dot))
-                        })
-                        .child(
-                            Button::new("titlebar-tab-color")
-                                .xsmall()
-                                .ghost()
-                                .label(color_label)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.cycle_active_tab_color(cx);
-                                })),
-                        ),
-                )
-                .child(
-                    Button::new("titlebar-theme")
-                        .xsmall()
-                        .ghost()
-                        .label(theme_label)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.cycle_theme(cx);
-                        })),
-                )
-                .child(div().w(px(1.0)).h(px(14.0)).bg(border))
-                .child(make_dock_toggle(
-                    "titlebar-toggle-left",
-                    "Left",
-                    state.left_open,
-                    DockPlacement::Left,
-                    cx,
-                ))
-                .child(make_dock_toggle(
-                    "titlebar-toggle-bottom",
-                    "Bottom",
-                    state.bottom_open,
-                    DockPlacement::Bottom,
-                    cx,
-                ))
-                .child(make_dock_toggle(
-                    "titlebar-toggle-right",
-                    "Right",
-                    state.right_open,
-                    DockPlacement::Right,
-                    cx,
-                ))
-                .child(
-                    Button::new("titlebar-command-palette")
-                        .xsmall()
-                        .secondary()
-                        .label(palette_label)
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.open_command_palette(PaletteMode::CommandSearch, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("titlebar-reset-layout")
-                        .xsmall()
-                        .ghost()
-                        .label("Reset")
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.reset_layout(window, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .pl(px(4.0))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_xs()
                         .text_color(muted)
-                        .child(quit_hint),
+                        .child("Search sessions, hosts, or commands..."),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(panel)
+                        .text_xs()
+                        .text_color(muted)
+                        .child(palette_label),
                 ),
+        );
+
+    let right = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(2.0))
+        .w(px(260.0))
+        .flex_shrink_0()
+        .child(
+            icon_button(
+                "titlebar-split-right",
+                IconName::Columns2,
+                "Split Right",
+                false,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.split_active_terminal(gpui_kit::component::Placement::Right, window, cx);
+            })),
+        )
+        .child(
+            icon_button("titlebar-split-down", IconName::Rows2, "Split Down", false).on_click(
+                cx.listener(|this, _ev, window, cx| {
+                    this.split_active_terminal(gpui_kit::component::Placement::Bottom, window, cx);
+                }),
+            ),
+        )
+        .child(
+            Button::new("titlebar-tab-color")
+                .xsmall()
+                .ghost()
+                .tooltip(format!("Tab color: {tab_color_name}"))
+                .child(div().size(px(8.0)).rounded_full().bg(tab_dot))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.cycle_active_tab_color(cx);
+                })),
+        )
+        .child(
+            icon_button(
+                "titlebar-theme",
+                IconName::Palette,
+                format!("Theme: {theme_label}"),
+                false,
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.cycle_theme(cx);
+            })),
+        )
+        .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(border))
+        .child(
+            icon_button(
+                "titlebar-toggle-left",
+                if state.left_open {
+                    IconName::PanelLeftClose
+                } else {
+                    IconName::PanelLeftOpen
+                },
+                "Toggle Left Dock",
+                state.left_open,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.toggle_dock(DockPlacement::Left, window, cx);
+            })),
+        )
+        .child(
+            icon_button(
+                "titlebar-toggle-bottom",
+                if state.bottom_open {
+                    IconName::PanelBottomClose
+                } else {
+                    IconName::PanelBottomOpen
+                },
+                "Toggle Bottom Dock",
+                state.bottom_open,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.toggle_dock(DockPlacement::Bottom, window, cx);
+            })),
+        )
+        .child(
+            icon_button(
+                "titlebar-toggle-right",
+                if state.right_open {
+                    IconName::PanelRightClose
+                } else {
+                    IconName::PanelRightOpen
+                },
+                "Toggle Right Dock",
+                state.right_open,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.toggle_dock(DockPlacement::Right, window, cx);
+            })),
+        )
+        .child(
+            icon_button(
+                "titlebar-reset-layout",
+                IconName::RotateCcw,
+                "Reset Layout",
+                false,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.reset_layout(window, cx);
+            })),
+        );
+
+    TitleBar::new()
+        .h(px(36.0))
+        .bg(theme.title_bar)
+        .border_color(theme.title_bar_border)
+        .child(
+            div()
+                .w_full()
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(left)
+                .child(center)
+                .child(right),
         )
 }

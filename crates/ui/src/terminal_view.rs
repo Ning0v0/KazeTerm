@@ -46,6 +46,8 @@ fn record_terminal_vault_activity(cx: &App) {
 }
 
 const FRAME_PACING_INTERVAL: Duration = Duration::from_millis(8);
+/// Direction A terminal canvas inner padding (12px).
+const TERMINAL_PADDING: f32 = 12.0;
 const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
 const GLYPH_CACHE_GEN_CAP: usize = MAX_GLYPH_CACHE_ENTRIES / 2;
 
@@ -464,6 +466,40 @@ fn is_direct_text_keystroke(ks: &Keystroke) -> bool {
         || key_lower == "space"
 }
 
+/// Map a window-space pointer position against the padded inner terminal canvas bounds.
+fn cell_from_viewport_position(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    cell_w: Pixels,
+    cell_h: Pixels,
+    cols: usize,
+    rows: usize,
+) -> (usize, usize, CellSide) {
+    let cw = f32::from(cell_w).max(1.0);
+    let ch = f32::from(cell_h).max(1.0);
+    let rel_x = (f32::from(position.x) - f32::from(bounds.origin.x)).max(0.0);
+    let rel_y = (f32::from(position.y) - f32::from(bounds.origin.y)).max(0.0);
+    let col = ((rel_x / cw).floor() as usize).min(cols.saturating_sub(1));
+    let row = ((rel_y / ch).floor() as usize).min(rows.saturating_sub(1));
+    let frac_x = rel_x - (col as f32) * cw;
+    let side = if frac_x < cw * 0.5 {
+        CellSide::Left
+    } else {
+        CellSide::Right
+    };
+    (row, col, side)
+}
+
+/// Compute grid dimensions from the padded inner canvas bounds.
+fn grid_size_from_bounds(bounds: Bounds<Pixels>, cell_w: Pixels, cell_h: Pixels) -> (u16, u16) {
+    let cw = f32::from(cell_w).max(1.0);
+    let ch = f32::from(cell_h).max(1.0);
+    (
+        ((f32::from(bounds.size.width) / cw).floor() as u16).max(2),
+        ((f32::from(bounds.size.height) / ch).floor() as u16).max(1),
+    )
+}
+
 struct TerminalPrepaintState {
     snapshot: TerminalSnapshot,
     cell_width: Pixels,
@@ -665,22 +701,7 @@ impl TerminalView {
         let bounds = self.bounds_cell.get();
         let (cell_w, cell_h) = self.cell_metrics.get();
         let (cols, rows) = self.engine.size();
-
-        let cw = f32::from(cell_w).max(1.0);
-        let ch = f32::from(cell_h).max(1.0);
-        let rel_x = (f32::from(position.x) - f32::from(bounds.origin.x)).max(0.0);
-        let rel_y = (f32::from(position.y) - f32::from(bounds.origin.y)).max(0.0);
-
-        let col = ((rel_x / cw).floor() as usize).min(cols.saturating_sub(1));
-        let row = ((rel_y / ch).floor() as usize).min(rows.saturating_sub(1));
-        let frac_x = rel_x - (col as f32) * cw;
-        let side = if frac_x < cw * 0.5 {
-            CellSide::Left
-        } else {
-            CellSide::Right
-        };
-
-        (row, col, side)
+        cell_from_viewport_position(position, bounds, cell_w, cell_h, cols, rows)
     }
 
     fn refresh_autocomplete(&mut self, snap: &TerminalSnapshot, cx: &App) {
@@ -1158,12 +1179,15 @@ impl Render for TerminalView {
 
         // Copy theme colors upfront before attaching popup listeners.
         let theme = cx.theme();
-        let popup_bg = theme.secondary;
+        let popup_bg = theme.muted;
+        let popup_panel = theme.secondary;
         let popup_border = theme.border;
         let popup_fg = theme.foreground;
         let popup_muted = theme.muted_foreground;
         let popup_accent = theme.accent;
         let popup_accent_fg = theme.accent_foreground;
+        let popup_success = theme.success_foreground;
+        let popup_warning = theme.warning_foreground;
 
         let popup_el = if self.autocomplete.is_visible() && !ime_composing {
             let bounds = self.bounds_cell.get();
@@ -1171,15 +1195,17 @@ impl Render for TerminalView {
             let (cursor_row, cursor_col) = self.last_cursor.get();
             let cw = f32::from(cell_w).max(1.0);
             let ch = f32::from(cell_h).max(1.0);
-            let popup_w_px = 400.0_f32;
+            let popup_w_px = 440.0_f32;
             let row_h_px = 24.0_f32;
             let popup_h_px =
                 (self.autocomplete.candidates.len() as f32 * row_h_px + 28.0).min(240.0);
             let vw = f32::from(bounds.size.width).max(popup_w_px + 16.0);
             let vh = f32::from(bounds.size.height).max(96.0);
-            let left_px = ((cursor_col as f32) * cw).clamp(4.0, (vw - popup_w_px - 4.0).max(4.0));
-            let below_top = ((cursor_row + 1) as f32) * ch + 2.0;
-            let above_top = ((cursor_row as f32) * ch - popup_h_px - 2.0).max(4.0);
+            let left_px = ((cursor_col as f32) * cw).clamp(4.0, (vw - popup_w_px - 4.0).max(4.0))
+                + TERMINAL_PADDING;
+            let below_top = ((cursor_row + 1) as f32) * ch + 2.0 + TERMINAL_PADDING;
+            let above_top =
+                ((cursor_row as f32) * ch - popup_h_px - 2.0).max(4.0) + TERMINAL_PADDING;
             let top_px = if below_top + popup_h_px <= vh - 4.0 {
                 below_top
             } else {
@@ -1194,7 +1220,7 @@ impl Render for TerminalView {
                 .w(px(popup_w_px))
                 .flex()
                 .flex_col()
-                .rounded(px(6.0))
+                .rounded(px(crate::theme::RADIUS_POPUP))
                 .border_1()
                 .border_color(popup_border)
                 .bg(popup_bg)
@@ -1212,6 +1238,11 @@ impl Render for TerminalView {
                 };
                 let row_bg = if is_sel { popup_accent } else { popup_bg };
                 let title_color = if is_sel { popup_accent_fg } else { popup_fg };
+                let badge_fg = match cand.kind {
+                    CompletionKind::History | CompletionKind::Flag => popup_accent_fg,
+                    CompletionKind::Command => popup_success,
+                    CompletionKind::Subcommand => popup_warning,
+                };
 
                 panel = panel.child(
                     div()
@@ -1223,7 +1254,7 @@ impl Render for TerminalView {
                         .gap(px(6.0))
                         .px(px(6.0))
                         .py(px(3.0))
-                        .rounded(px(4.0))
+                        .rounded(px(crate::theme::RADIUS_INPUT))
                         .bg(row_bg)
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.accept_completion_at(idx, cx);
@@ -1235,7 +1266,18 @@ impl Render for TerminalView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .overflow_hidden()
-                                .child(div().text_xs().text_color(popup_accent_fg).child(badge))
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(popup_border)
+                                        .bg(popup_panel)
+                                        .text_xs()
+                                        .text_color(badge_fg)
+                                        .child(badge),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -1283,7 +1325,7 @@ impl Render for TerminalView {
                         } else {
                             "▼".to_owned()
                         };
-                        let top_px = (m.viewport_row as f32) * ch + 1.0;
+                        let top_px = (m.viewport_row as f32) * ch + 1.0 + TERMINAL_PADDING;
                         let (chip_bg, chip_fg) = if m.folded {
                             (popup_accent, popup_accent_fg)
                         } else {
@@ -1293,10 +1335,10 @@ impl Render for TerminalView {
                             .id(("term-fold-gutter", block_id))
                             .absolute()
                             .top(px(top_px))
-                            .right(px(6.0))
+                            .right(px(6.0 + TERMINAL_PADDING))
                             .px(px(5.0))
                             .py(px(1.0))
-                            .rounded(px(3.0))
+                            .rounded(px(crate::theme::RADIUS_INPUT))
                             .border_1()
                             .border_color(popup_border)
                             .bg(chip_bg)
@@ -1319,6 +1361,8 @@ impl Render for TerminalView {
             .relative()
             .size_full()
             .overflow_hidden()
+            .p(px(TERMINAL_PADDING))
+            .bg(palette.background)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
@@ -1351,8 +1395,7 @@ impl Render for TerminalView {
 
                         let cw = f32::from(cell_width).max(1.0);
                         let ch = f32::from(cell_height).max(1.0);
-                        let cols = ((f32::from(bounds.size.width) / cw).floor() as u16).max(2);
-                        let rows = ((f32::from(bounds.size.height) / ch).floor() as u16).max(1);
+                        let (cols, rows) = grid_size_from_bounds(bounds, cell_width, cell_height);
                         let new_size = TerminalSize {
                             cols,
                             rows,
@@ -1760,5 +1803,60 @@ mod tests {
         // Once 900s elapse without further terminal input, vault locks at t=2_600.
         assert!(monitor.check_and_lock_at(&store, 2_600));
         assert_eq!(store.status().expect("status"), VaultStatus::Locked);
+    }
+
+    #[test]
+    fn padded_terminal_bounds_map_pointer_and_grid_correctly() {
+        let bounds = Bounds::new(point(px(12.0), px(12.0)), size(px(380.0), px(240.0)));
+        let (cols, rows) = grid_size_from_bounds(bounds, px(10.0), px(20.0));
+        assert_eq!((cols, rows), (38, 12));
+
+        // Clicks in the 12px padding clamp to the first cell instead of underflowing.
+        assert_eq!(
+            cell_from_viewport_position(
+                point(px(0.0), px(0.0)),
+                bounds,
+                px(10.0),
+                px(20.0),
+                38,
+                12
+            ),
+            (0, 0, CellSide::Left)
+        );
+        assert_eq!(
+            cell_from_viewport_position(
+                point(px(12.0), px(12.0)),
+                bounds,
+                px(10.0),
+                px(20.0),
+                38,
+                12
+            ),
+            (0, 0, CellSide::Left)
+        );
+        // Cell (3, 7) starts at padded origin + (70, 60); right half -> Right side.
+        assert_eq!(
+            cell_from_viewport_position(
+                point(px(12.0 + 78.0), px(12.0 + 64.0)),
+                bounds,
+                px(10.0),
+                px(20.0),
+                38,
+                12,
+            ),
+            (3, 7, CellSide::Right)
+        );
+        // Out-of-bounds positions clamp to the last visible cell.
+        assert_eq!(
+            cell_from_viewport_position(
+                point(px(2000.0), px(2000.0)),
+                bounds,
+                px(10.0),
+                px(20.0),
+                38,
+                12,
+            ),
+            (11, 37, CellSide::Right)
+        );
     }
 }

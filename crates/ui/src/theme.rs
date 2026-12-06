@@ -12,6 +12,27 @@ use serde::{Deserialize, Serialize};
 use crate::terminal_palette::TerminalPalette;
 use crate::workspace::layout::default_config_dir;
 
+/// Direction A surface hierarchy and semantic tokens (OneDark / default dark theme).
+pub const DIRECTION_A_TERMINAL: u32 = 0x0D1017;
+pub const DIRECTION_A_PANEL: u32 = 0x131720;
+pub const DIRECTION_A_BAR: u32 = 0x10141C;
+pub const DIRECTION_A_ELEVATED: u32 = 0x191F2C;
+pub const DIRECTION_A_BORDER: u32 = 0x232A39;
+pub const DIRECTION_A_ACCENT: u32 = 0x4F8BFF;
+pub const DIRECTION_A_PROD: u32 = 0xF85149;
+pub const DIRECTION_A_STAGING: u32 = 0xE5C07B;
+pub const DIRECTION_A_DEV: u32 = 0x3FB950;
+pub const DIRECTION_A_TEXT: u32 = 0xD7DBE0;
+pub const DIRECTION_A_MUTED: u32 = 0x8B93A3;
+
+/// Standard Direction A radii in CSS pixels.
+pub const RADIUS_INPUT: f32 = 6.0;
+pub const RADIUS_POPUP: f32 = 8.0;
+pub const RADIUS_MODAL: f32 = 10.0;
+
+/// Direction A 4px spacing unit (4 / 8 / 12 / 16px grid).
+pub const SPACING_UNIT: f32 = 4.0;
+
 /// Built-in IDE and terminal themes inspired by WindTerm.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,29 +163,29 @@ impl ThemeId {
             Self::OneDark => AppThemeSpec {
                 id: Self::OneDark,
                 mode: ThemeMode::Dark,
-                background: rgb(0x1E2127).into(),
-                foreground: rgb(0xABB2BF).into(),
-                secondary: rgb(0x21252B).into(),
-                secondary_foreground: rgb(0xD7DAE0).into(),
-                muted: rgb(0x2C313A).into(),
-                muted_foreground: rgb(0x7F848E).into(),
-                border: rgb(0x323842).into(),
-                accent: rgb(0x2C3442).into(),
-                accent_foreground: rgb(0x61AFEF).into(),
-                primary: rgb(0x528BFF).into(),
+                background: rgb(DIRECTION_A_TERMINAL).into(),
+                foreground: rgb(DIRECTION_A_TEXT).into(),
+                secondary: rgb(DIRECTION_A_PANEL).into(),
+                secondary_foreground: rgb(DIRECTION_A_TEXT).into(),
+                muted: rgb(DIRECTION_A_ELEVATED).into(),
+                muted_foreground: rgb(DIRECTION_A_MUTED).into(),
+                border: rgb(DIRECTION_A_BORDER).into(),
+                accent: rgb(0x1B2436).into(),
+                accent_foreground: rgb(DIRECTION_A_ACCENT).into(),
+                primary: rgb(DIRECTION_A_ACCENT).into(),
                 primary_foreground: rgb(0xFFFFFF).into(),
-                tab: rgb(0x21252B).into(),
-                tab_active: rgb(0x1E2127).into(),
-                tab_active_foreground: rgb(0xE6EFFF).into(),
-                tab_bar: rgb(0x21252B).into(),
-                tab_foreground: rgb(0x7F848E).into(),
-                title_bar: rgb(0x21252B).into(),
-                title_bar_border: rgb(0x323842).into(),
-                status_bar: rgb(0x21252B).into(),
-                status_bar_border: rgb(0x323842).into(),
-                sidebar: rgb(0x21252B).into(),
-                sidebar_border: rgb(0x323842).into(),
-                sidebar_foreground: rgb(0xABB2BF).into(),
+                tab: rgb(DIRECTION_A_PANEL).into(),
+                tab_active: rgb(DIRECTION_A_TERMINAL).into(),
+                tab_active_foreground: rgb(DIRECTION_A_TEXT).into(),
+                tab_bar: rgb(DIRECTION_A_BAR).into(),
+                tab_foreground: rgb(DIRECTION_A_MUTED).into(),
+                title_bar: rgb(DIRECTION_A_BAR).into(),
+                title_bar_border: rgb(DIRECTION_A_BORDER).into(),
+                status_bar: rgb(DIRECTION_A_BAR).into(),
+                status_bar_border: rgb(DIRECTION_A_BORDER).into(),
+                sidebar: rgb(DIRECTION_A_PANEL).into(),
+                sidebar_border: rgb(DIRECTION_A_BORDER).into(),
+                sidebar_foreground: rgb(DIRECTION_A_TEXT).into(),
                 terminal_palette: TerminalPalette::one_dark(),
             },
         }
@@ -232,6 +253,36 @@ impl AppThemeSpec {
         colors.sidebar = self.sidebar;
         colors.sidebar_border = self.sidebar_border;
         colors.sidebar_foreground = self.sidebar_foreground;
+
+        if self.id == ThemeId::OneDark {
+            let prod: Hsla = rgb(DIRECTION_A_PROD).into();
+            let staging: Hsla = rgb(DIRECTION_A_STAGING).into();
+            let dev: Hsla = rgb(DIRECTION_A_DEV).into();
+            colors.caret = self.primary;
+            colors.input = self.border;
+            colors.link = self.primary;
+            colors.link_hover = self.accent_foreground;
+            colors.danger = prod;
+            colors.danger_foreground = prod;
+            colors.danger_hover = Hsla { a: 0.18, ..prod };
+            colors.danger_active = Hsla { a: 0.24, ..prod };
+            colors.success = dev;
+            colors.success_foreground = dev;
+            colors.success_hover = Hsla { a: 0.18, ..dev };
+            colors.success_active = Hsla { a: 0.24, ..dev };
+            colors.warning = staging;
+            colors.warning_foreground = staging;
+            colors.warning_hover = Hsla { a: 0.18, ..staging };
+            colors.warning_active = Hsla { a: 0.24, ..staging };
+            colors.button = self.secondary;
+            colors.button_hover = self.muted;
+            colors.button_active = self.muted;
+            colors.button_foreground = self.foreground;
+            colors.list = self.secondary;
+            colors.list_hover = self.muted;
+            colors.list_active = self.accent;
+            colors.list_active_border = self.border;
+        }
     }
 }
 
@@ -375,6 +426,30 @@ impl AppSettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direction_a_one_dark_tokens_match_specified_palette() {
+        let spec = ThemeId::OneDark.spec();
+        assert_eq!(spec.background, Hsla::from(rgb(DIRECTION_A_TERMINAL)));
+        assert_eq!(spec.secondary, Hsla::from(rgb(DIRECTION_A_PANEL)));
+        assert_eq!(spec.title_bar, Hsla::from(rgb(DIRECTION_A_BAR)));
+        assert_eq!(spec.muted, Hsla::from(rgb(DIRECTION_A_ELEVATED)));
+        assert_eq!(spec.border, Hsla::from(rgb(DIRECTION_A_BORDER)));
+        assert_eq!(spec.primary, Hsla::from(rgb(DIRECTION_A_ACCENT)));
+        assert_eq!(spec.foreground, Hsla::from(rgb(DIRECTION_A_TEXT)));
+        assert_eq!(spec.muted_foreground, Hsla::from(rgb(DIRECTION_A_MUTED)));
+        assert_eq!(
+            spec.terminal_palette.background,
+            Hsla::from(rgb(DIRECTION_A_TERMINAL))
+        );
+        assert_eq!(
+            spec.terminal_palette.foreground,
+            Hsla::from(rgb(DIRECTION_A_TEXT))
+        );
+        assert_eq!(RADIUS_INPUT, 6.0);
+        assert_eq!(RADIUS_POPUP, 8.0);
+        assert_eq!(RADIUS_MODAL, 10.0);
+    }
 
     #[test]
     fn all_four_builtin_themes_have_distinct_palettes_and_modes() {

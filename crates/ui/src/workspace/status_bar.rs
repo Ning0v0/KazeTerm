@@ -7,6 +7,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, component::ActiveTheme as _, div, px, rgb,
 };
 
+use crate::theme::RADIUS_INPUT;
 use crate::workspace::WorkspaceView;
 
 const SPARKLINE_MAX_BARS: usize = 16;
@@ -184,7 +185,7 @@ fn status_chip(
     div()
         .px(px(6.0))
         .py(px(1.0))
-        .rounded(px(3.0))
+        .rounded(px(RADIUS_INPUT))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -214,7 +215,7 @@ fn render_remote_metrics_strip(
         .h(px(14.0))
         .px(px(3.0))
         .py(px(1.0))
-        .rounded(px(3.0))
+        .rounded(px(RADIUS_INPUT))
         .border_1()
         .border_color(border);
     for norm in bars {

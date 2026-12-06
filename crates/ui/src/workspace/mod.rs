@@ -21,14 +21,20 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use core_types::{Bytes, ProtocolKind, SessionId, SessionTransport, TabColor};
+use gpui_kit::assets::IconName;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Global, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window,
+    AnyElement, App, AppContext as _, Context, Entity, Global, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
+    Task, Window,
     component::{
-        ActiveTheme as _, Placement,
+        ActiveTheme as _, Placement, Sizable as _,
+        button::{Button, ButtonVariants as _},
         dock::{DockArea, DockEvent, DockPlacement, DockSkin, InsertTarget, PanelId, PanelStyle},
+        input::Input,
+        menu::{DropdownMenu as _, PopupMenuItem},
+        switch::Switch,
     },
-    div,
+    div, px,
 };
 use protocol::SshTransport;
 use term_engine::HighlightEngine;
@@ -45,11 +51,16 @@ use self::intelligence_state::{WorkspaceIntelligence, WorkspaceIntelligenceHandl
 use self::layout::{
     DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_dock_area_state,
 };
-use self::panels::{TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels};
+use self::panels::{
+    TAB_COLOR_BLUE, TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels,
+    tab_color_to_hsla,
+};
 use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::sender_panel::{BroadcastTargetInfo, SendTarget, resolve_broadcast_targets};
 use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
-use self::session_manager::{SessionManagerPanel, VaultIdleLockMonitor, WorkspaceVaultHandle};
+use self::session_manager::{
+    AuthKind, SessionEditorView, SessionManagerPanel, VaultIdleLockMonitor, WorkspaceVaultHandle,
+};
 use self::sftp_explorer::{ActiveSftpContext, WorkspaceSftpHandle};
 use self::status_bar::{RemoteMetricsSummary, StatusBarSnapshot, render_status_bar};
 use self::titlebar::{TitleBarState, render_workspace_titlebar};
@@ -61,7 +72,7 @@ pub use crate::keybindings::{
 };
 use crate::keybindings::{CommandId, KeybindingStore, active_keybindings, bind_workspace_keys};
 use crate::terminal_view::tokio_handle;
-use crate::theme::{AppSettings, AppSettingsStore, ThemeId, apply_theme};
+use crate::theme::{AppSettings, AppSettingsStore, RADIUS_MODAL, ThemeId, apply_theme};
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -529,6 +540,16 @@ impl WorkspaceView {
             let state = cx.update(|cx| dock_area.read(cx).dump(cx));
             let _ = store.save(&state);
         }));
+    }
+
+    fn session_manager_entity(&self, cx: &App) -> Option<Entity<SessionManagerPanel>> {
+        let area = self.dock_area.read(cx);
+        area.layout(DockPlacement::Left).and_then(|tree| {
+            tree.panels().find_map(|pid| {
+                area.panel(pid)
+                    .and_then(|pv| pv.view().downcast::<SessionManagerPanel>().ok())
+            })
+        })
     }
 
     fn center_terminals(&self, cx: &App) -> Vec<Entity<TerminalPanel>> {
@@ -1044,6 +1065,389 @@ impl WorkspaceView {
     }
 }
 
+fn editor_field(label: &'static str, input: impl IntoElement, muted: Hsla) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(div().text_xs().text_color(muted).child(label))
+        .child(input)
+}
+
+fn render_session_editor_modal(
+    view: &SessionEditorView,
+    panel: Entity<SessionManagerPanel>,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let border = theme.border;
+    let elevated = theme.muted;
+    let backdrop = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: 0.72,
+    };
+
+    let heading = if view.editing {
+        "Edit Session"
+    } else {
+        "New Session"
+    };
+
+    let panel_close = panel.clone();
+    let panel_escape = panel.clone();
+    let panel_backdrop = panel.clone();
+    let panel_save = panel.clone();
+
+    let mut protocol_row = div().flex().flex_row().gap(px(4.0));
+    for (id, label, protocol) in [
+        ("session-proto-ssh", "SSH", ProtocolKind::Ssh),
+        ("session-proto-local", "Local PTY", ProtocolKind::LocalPty),
+    ] {
+        let selected = view.protocol == protocol;
+        let panel = panel.clone();
+        let mut button = Button::new(id).xsmall();
+        button = if selected {
+            button.secondary()
+        } else {
+            button.ghost()
+        };
+        protocol_row = protocol_row.child(button.label(label).on_click(move |_ev, _w, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_session_editor_protocol(protocol, cx);
+            });
+        }));
+    }
+
+    let mut auth_row = div().flex().flex_row().gap(px(4.0));
+    for (id, label, auth_kind) in [
+        ("session-auth-agent", "SSH Agent", AuthKind::Agent),
+        ("session-auth-password", "Password", AuthKind::Password),
+        ("session-auth-key", "Public Key", AuthKind::PublicKey),
+    ] {
+        let selected = view.auth_kind == auth_kind;
+        let panel = panel.clone();
+        let mut button = Button::new(id).xsmall();
+        button = if selected {
+            button.secondary()
+        } else {
+            button.ghost()
+        };
+        auth_row = auth_row.child(button.label(label).on_click(move |_ev, _w, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_session_editor_auth(auth_kind, cx);
+            });
+        }));
+    }
+
+    let mut color_row = div().flex().flex_row().items_center().gap(px(8.0));
+    for (idx, (label, color)) in [
+        ("None", None),
+        ("Prod", Some(TabColor::PROD_RED)),
+        ("Staging", Some(TabColor::STAGING_YELLOW)),
+        ("Dev", Some(TabColor::DEV_GREEN)),
+        ("Blue", Some(TAB_COLOR_BLUE)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let selected = view.tab_color == color;
+        let dot = color.map(tab_color_to_hsla).unwrap_or(muted);
+        let panel = panel.clone();
+        let mut swatch = Button::new(("session-color-swatch", idx)).xsmall();
+        swatch = if selected {
+            swatch.secondary()
+        } else {
+            swatch.ghost()
+        };
+        color_row = color_row.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    swatch
+                        .tooltip(label)
+                        .child(div().size(px(10.0)).rounded_full().bg(dot))
+                        .on_click(move |_ev, _w, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.set_session_editor_tab_color(color, cx);
+                            });
+                        }),
+                )
+                .child(div().text_xs().text_color(muted).child(label)),
+        );
+    }
+
+    let jump_panel = panel.clone();
+    let jump_hosts = view.jump_hosts.clone();
+    let forward_panel = panel.clone();
+
+    let mut card = div()
+        .id("session-editor-card")
+        .w(px(520.0))
+        .max_h(px(760.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .p(px(16.0))
+        .rounded(px(RADIUS_MODAL))
+        .border_1()
+        .border_color(border)
+        .bg(elevated)
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_sm().text_color(theme.foreground).child(heading))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Configure the connection and appearance."),
+                        ),
+                )
+                .child(
+                    Button::new("session-editor-close")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::X)
+                        .tooltip("Close")
+                        .on_click({
+                            let panel = panel_close.clone();
+                            move |_ev, window, cx| {
+                                panel.update(cx, |panel, cx| {
+                                    panel.close_session_editor_modal(window, cx);
+                                });
+                            }
+                        }),
+                ),
+        )
+        .child(editor_field(
+            "DISPLAY NAME",
+            Input::new(&view.name).xsmall(),
+            muted,
+        ))
+        .child(editor_field(
+            "FOLDER",
+            Input::new(&view.folder).xsmall(),
+            muted,
+        ));
+
+    if view.is_ssh() {
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w_0().child(editor_field(
+                        "HOST",
+                        Input::new(&view.host).xsmall(),
+                        muted,
+                    )))
+                    .child(div().w(px(96.0)).flex_shrink_0().child(editor_field(
+                        "PORT",
+                        Input::new(&view.port).xsmall(),
+                        muted,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w_0().child(editor_field(
+                        "USERNAME",
+                        Input::new(&view.username).xsmall(),
+                        muted,
+                    )))
+                    .child(div().w(px(120.0)).flex_shrink_0().child(editor_field(
+                        "KEEPALIVE (S)",
+                        Input::new(&view.keepalive).xsmall(),
+                        muted,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_xs().text_color(muted).child("PROTOCOL"))
+                    .child(protocol_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_xs().text_color(muted).child("AUTH"))
+                    .child(auth_row),
+            );
+
+        if view.is_public_key() {
+            card = card.child(editor_field(
+                "IDENTITY FILE",
+                Input::new(&view.identity_file).xsmall(),
+                muted,
+            ));
+        }
+        if view.auth_kind != AuthKind::Agent {
+            card = card.child(editor_field(
+                "PASSWORD / PASSPHRASE",
+                Input::new(&view.secret).xsmall(),
+                muted,
+            ));
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    Button::new("session-editor-jump")
+                        .xsmall()
+                        .secondary()
+                        .icon(IconName::Network)
+                        .label(format!("Jump Host: {}", view.jump_label))
+                        .dropdown_menu(move |menu, _window, _cx| {
+                            let none_panel = jump_panel.clone();
+                            let mut menu = menu.item(PopupMenuItem::new("None").on_click(
+                                move |_ev, _w, cx| {
+                                    none_panel.update(cx, |panel, cx| {
+                                        panel.set_session_editor_jump(None, cx);
+                                    });
+                                },
+                            ));
+                            for (hop_id, hop_name) in jump_hosts.clone() {
+                                let hop_panel = jump_panel.clone();
+                                menu = menu.item(PopupMenuItem::new(hop_name).on_click(
+                                    move |_ev, _w, cx| {
+                                        hop_panel.update(cx, |panel, cx| {
+                                            panel.set_session_editor_jump(Some(hop_id), cx);
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    Switch::new("session-editor-forward-agent")
+                        .checked(view.forward_agent)
+                        .label("Forward Agent")
+                        .on_click(move |checked, _w, cx| {
+                            forward_panel.update(cx, |panel, cx| {
+                                panel.set_session_editor_forward_agent(*checked, cx);
+                            });
+                        }),
+                ),
+        );
+    } else {
+        card = card
+            .child(editor_field(
+                "SHELL / COMMAND",
+                Input::new(&view.host).xsmall(),
+                muted,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_xs().text_color(muted).child("PROTOCOL"))
+                    .child(protocol_row),
+            );
+    }
+
+    card = card
+        .child(editor_field("TAGS", Input::new(&view.tags).xsmall(), muted))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_xs().text_color(muted).child("TAB COLOR"))
+                .child(color_row),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(
+                    Button::new("session-editor-cancel")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click({
+                            let panel = panel_close.clone();
+                            move |_ev, window, cx| {
+                                panel.update(cx, |panel, cx| {
+                                    panel.close_session_editor_modal(window, cx);
+                                });
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("session-editor-save")
+                        .small()
+                        .primary()
+                        .label("Save Session")
+                        .on_click(move |_ev, window, cx| {
+                            panel_save.update(cx, |panel, cx| {
+                                panel.save_session_editor_modal(window, cx);
+                            });
+                        }),
+                ),
+        );
+
+    div()
+        .id("session-editor-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(backdrop)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_this, _ev, window, cx| {
+                panel_backdrop.update(cx, |panel, cx| {
+                    panel.close_session_editor_modal(window, cx);
+                });
+            }),
+        )
+        .capture_key_down(cx.listener(move |_this, ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key.as_str() == "escape" {
+                cx.stop_propagation();
+                panel_escape.update(cx, |panel, cx| {
+                    panel.close_session_editor_modal(window, cx);
+                });
+            }
+        }))
+        .child(card)
+        .into_any_element()
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let terminals = self.center_terminals(cx);
@@ -1089,6 +1493,15 @@ impl Render for WorkspaceView {
         let theme = cx.theme();
         let bg = theme.background;
         let fg = theme.foreground;
+
+        let session_editor = self.session_manager_entity(cx).and_then(|panel| {
+            panel
+                .read(cx)
+                .session_editor_view()
+                .map(|view| (panel, view))
+        });
+        let session_modal =
+            session_editor.map(|(panel, view)| render_session_editor_modal(&view, panel, cx));
 
         div()
             .id("kazeterm-workspace-root")
@@ -1149,6 +1562,7 @@ impl Render for WorkspaceView {
                     .child(self.dock_area.clone()),
             )
             .child(render_status_bar(&status_snapshot, cx))
+            .children(session_modal)
             .children(self.palette.clone())
     }
 }

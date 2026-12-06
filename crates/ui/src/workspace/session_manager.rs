@@ -10,16 +10,18 @@ use core_types::{
     AuthMethod, ProtocolKind, SecretString, SessionId, SessionProfile, TabColor, VaultResult,
     new_session_id,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     Global, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
     Window,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
         input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
     },
     div,
     prelude::FluentBuilder as _,
@@ -31,9 +33,10 @@ use vault::{
 };
 
 use crate::terminal_view::tokio_handle;
+use crate::theme::RADIUS_INPUT;
 use crate::workspace::WorkspaceView;
 use crate::workspace::layout::PANEL_SESSIONS;
-use crate::workspace::panels::{next_tab_color, tab_color_label, tab_color_to_hsla};
+use crate::workspace::panels::tab_color_to_hsla;
 use crate::workspace::session_launcher::default_openssh_config_path;
 
 fn epoch_secs_now() -> u64 {
@@ -397,7 +400,7 @@ pub fn parse_tags_csv(input: &str) -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthKind {
+pub(crate) enum AuthKind {
     Agent,
     Password,
     PublicKey,
@@ -409,22 +412,6 @@ impl AuthKind {
             AuthMethod::Agent => Self::Agent,
             AuthMethod::Password | AuthMethod::KeyboardInteractive => Self::Password,
             AuthMethod::PublicKey { .. } => Self::PublicKey,
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            Self::Agent => Self::Password,
-            Self::Password => Self::PublicKey,
-            Self::PublicKey => Self::Agent,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Agent => "SSH Agent",
-            Self::Password => "Password",
-            Self::PublicKey => "Public Key",
         }
     }
 }
@@ -488,6 +475,37 @@ struct SessionEditorState {
     secret: Entity<InputState>,
     tags: Entity<InputState>,
     keepalive: Entity<InputState>,
+}
+
+/// Immutable snapshot of the live session editor for the workspace-level modal overlay.
+#[derive(Clone)]
+pub(crate) struct SessionEditorView {
+    pub editing: bool,
+    pub protocol: ProtocolKind,
+    pub auth_kind: AuthKind,
+    pub tab_color: Option<TabColor>,
+    pub forward_agent: bool,
+    pub jump_hosts: Vec<(SessionId, String)>,
+    pub jump_label: String,
+    pub name: Entity<InputState>,
+    pub folder: Entity<InputState>,
+    pub host: Entity<InputState>,
+    pub port: Entity<InputState>,
+    pub username: Entity<InputState>,
+    pub identity_file: Entity<InputState>,
+    pub secret: Entity<InputState>,
+    pub tags: Entity<InputState>,
+    pub keepalive: Entity<InputState>,
+}
+
+impl SessionEditorView {
+    pub fn is_ssh(&self) -> bool {
+        self.protocol == ProtocolKind::Ssh
+    }
+
+    pub fn is_public_key(&self) -> bool {
+        self.auth_kind == AuthKind::PublicKey
+    }
 }
 
 struct FolderEditorState {
@@ -596,6 +614,13 @@ impl SessionManagerPanel {
     fn record_vault_activity(&self) {
         if let Some(monitor) = &self.idle_lock {
             monitor.record_activity();
+        }
+    }
+
+    /// Repaint the workspace overlay layer when the centered session editor changes.
+    fn notify_workspace(&self, cx: &mut Context<Self>) {
+        if let Some(workspace) = &self.workspace {
+            let _ = workspace.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -1034,6 +1059,7 @@ impl SessionManagerPanel {
             keepalive,
         });
         window.focus(&focus_target, cx);
+        self.notify_workspace(cx);
         cx.notify();
     }
 
@@ -1043,7 +1069,119 @@ impl SessionManagerPanel {
                 .secret
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
+        self.notify_workspace(cx);
         cx.notify();
+    }
+
+    /// Snapshot the live editor for the workspace-level centered modal.
+    pub(crate) fn session_editor_view(&self) -> Option<SessionEditorView> {
+        let editor = self.session_editor.as_ref()?;
+        let jump_label = match editor.jump_host {
+            None => "None".to_owned(),
+            Some(hop_id) => self
+                .all_sessions
+                .iter()
+                .find(|s| s.id == hop_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Unknown".to_owned()),
+        };
+        Some(SessionEditorView {
+            editing: editor.editing_id.is_some(),
+            protocol: editor.protocol,
+            auth_kind: editor.auth_kind,
+            tab_color: editor.tab_color,
+            forward_agent: editor.forward_agent,
+            jump_hosts: self
+                .all_sessions
+                .iter()
+                .filter(|session| {
+                    session.protocol == ProtocolKind::Ssh && Some(session.id) != editor.editing_id
+                })
+                .map(|session| (session.id, session.name.clone()))
+                .collect(),
+            jump_label,
+            name: editor.name.clone(),
+            folder: editor.folder.clone(),
+            host: editor.host.clone(),
+            port: editor.port.clone(),
+            username: editor.username.clone(),
+            identity_file: editor.identity_file.clone(),
+            secret: editor.secret.clone(),
+            tags: editor.tags.clone(),
+            keepalive: editor.keepalive.clone(),
+        })
+    }
+
+    pub(crate) fn set_session_editor_protocol(
+        &mut self,
+        protocol: ProtocolKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.protocol = protocol;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_auth(&mut self, auth_kind: AuthKind, cx: &mut Context<Self>) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.auth_kind = auth_kind;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_tab_color(
+        &mut self,
+        tab_color: Option<TabColor>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.tab_color = tab_color;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_forward_agent(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.forward_agent = enabled;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_jump(
+        &mut self,
+        jump_host: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.jump_host = jump_host;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_session_editor_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_session_editor(window, cx);
+    }
+
+    pub(crate) fn close_session_editor_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_session_editor(window, cx);
     }
 
     fn save_session_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1184,32 +1322,6 @@ impl SessionManagerPanel {
         } else {
             self.set_info_notice(format!("Saved session '{}'.", profile.name));
         }
-        cx.notify();
-    }
-
-    fn cycle_jump_host(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.session_editor.as_mut() else {
-            return;
-        };
-        let editing_id = editor.editing_id;
-        let candidates: Vec<SessionId> = self
-            .all_sessions
-            .iter()
-            .filter(|s| s.protocol == ProtocolKind::Ssh && Some(s.id) != editing_id)
-            .map(|s| s.id)
-            .collect();
-
-        editor.jump_host = if candidates.is_empty() {
-            None
-        } else {
-            match editor.jump_host {
-                None => Some(candidates[0]),
-                Some(curr) => match candidates.iter().position(|id| *id == curr) {
-                    Some(idx) if idx + 1 < candidates.len() => Some(candidates[idx + 1]),
-                    _ => None,
-                },
-            }
-        };
         cx.notify();
     }
 
@@ -1541,39 +1653,69 @@ impl SessionManagerPanel {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (status_label, status_color, vault_btn_label) = match self.vault_status {
-            VaultStatus::Uninitialized => ("Vault: Uninit", theme.warning_foreground, "Init Vault"),
-            VaultStatus::Locked => ("Vault: Locked", theme.danger, "Unlock"),
-            VaultStatus::Unlocked => ("Vault: Unlocked", theme.success_foreground, "Lock"),
+        let (status_label, status_color, vault_btn_label, vault_icon) = match self.vault_status {
+            VaultStatus::Uninitialized => (
+                "Vault: Uninit",
+                theme.warning_foreground,
+                "Init",
+                IconName::Lock,
+            ),
+            VaultStatus::Locked => ("Vault: Locked", theme.danger, "Unlock", IconName::Lock),
+            VaultStatus::Unlocked => (
+                "Vault: Unlocked",
+                theme.success_foreground,
+                "Lock",
+                IconName::LockOpen,
+            ),
         };
+        let panel = cx.entity();
 
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .pb(px(6.0))
+            .gap(px(8.0))
+            .pb(px(8.0))
             .border_b_1()
             .border_color(theme.border)
             .child(
                 div()
+                    .h(px(28.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(4.0))
-                    .child(div().text_xs().text_color(status_color).child(status_label))
+                    .px(px(8.0))
+                    .rounded(px(RADIUS_INPUT))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
+                            .child(
+                                Icon::new(vault_icon)
+                                    .size(px(13.0))
+                                    .text_color(status_color),
+                            )
+                            .child(div().text_xs().text_color(status_color).child(status_label)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
                             .when(self.vault_status == VaultStatus::Unlocked, |row| {
                                 row.child(
                                     Button::new("sessions-vault-change-pw")
                                         .xsmall()
                                         .ghost()
-                                        .label("Key")
+                                        .icon(IconName::KeyRound)
+                                        .tooltip("Change master password")
                                         .on_click(cx.listener(|this, _ev, window, cx| {
                                             this.open_vault_drawer_with_mode(
                                                 VaultDrawerMode::ChangePassword,
@@ -1602,14 +1744,15 @@ impl SessionManagerPanel {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_nowrap()
                     .items_center()
-                    .flex_wrap()
                     .gap(px(4.0))
                     .child(
                         Button::new("sessions-new-session")
                             .xsmall()
                             .primary()
-                            .label("+ Session")
+                            .icon(IconName::Plus)
+                            .label("Session")
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.open_session_editor(None, window, cx);
                             })),
@@ -1618,7 +1761,8 @@ impl SessionManagerPanel {
                         Button::new("sessions-new-folder")
                             .xsmall()
                             .ghost()
-                            .label("+ Folder")
+                            .icon(IconName::FolderPlus)
+                            .label("Folder")
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.open_folder_editor(
                                     FolderEditorMode::Create,
@@ -1630,31 +1774,43 @@ impl SessionManagerPanel {
                             })),
                     )
                     .child(
-                        Button::new("sessions-import-openssh")
+                        Button::new("sessions-import-menu")
                             .xsmall()
-                            .ghost()
-                            .label("Import SSH")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.import_openssh_config(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sessions-import-putty")
-                            .xsmall()
-                            .ghost()
-                            .label("PuTTY")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.prompt_import_putty(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sessions-import-xshell")
-                            .xsmall()
-                            .ghost()
-                            .label("Xshell")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.prompt_import_xshell(cx);
-                            })),
+                            .secondary()
+                            .icon(IconName::FolderOpen)
+                            .label("Import")
+                            .dropdown_menu(move |menu, _window, _cx| {
+                                let openssh_panel = panel.clone();
+                                let putty_panel = panel.clone();
+                                let xshell_panel = panel.clone();
+                                menu.item(
+                                    PopupMenuItem::new("OpenSSH (~/.ssh/config)")
+                                        .icon(IconName::Terminal)
+                                        .on_click(move |_ev, _window, cx| {
+                                            openssh_panel.update(cx, |panel, cx| {
+                                                panel.import_openssh_config(cx);
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("PuTTY (.reg)")
+                                        .icon(IconName::FileTerminal)
+                                        .on_click(move |_ev, _window, cx| {
+                                            putty_panel.update(cx, |panel, cx| {
+                                                panel.prompt_import_putty(cx);
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Xshell (.xsh / folder)")
+                                        .icon(IconName::FolderOpen)
+                                        .on_click(move |_ev, _window, cx| {
+                                            xshell_panel.update(cx, |panel, cx| {
+                                                panel.prompt_import_xshell(cx);
+                                            });
+                                        }),
+                                )
+                            }),
                     ),
             )
             .child(Input::new(&self.search_input).xsmall().cleanable(true))
@@ -1708,22 +1864,27 @@ impl SessionManagerPanel {
         };
         Some(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(RADIUS_INPUT))
                 .border_1()
                 .border_color(theme.border)
-                .bg(theme.secondary)
+                .bg(theme.muted)
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_xs()
                         .text_color(text_color)
+                        .whitespace_normal()
                         .child(notice.text.clone()),
                 )
                 .child(
@@ -1912,183 +2073,6 @@ impl SessionManagerPanel {
             )
     }
 
-    fn render_session_editor(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let editor = self.session_editor.as_ref()?;
-        let theme = cx.theme();
-        let heading = if editor.editing_id.is_some() {
-            "Edit Session"
-        } else {
-            "New Session"
-        };
-        let proto_label = match editor.protocol {
-            ProtocolKind::Ssh => "Proto: SSH",
-            ProtocolKind::LocalPty => "Proto: Local PTY",
-            other => {
-                if other == ProtocolKind::Serial {
-                    "Proto: Serial"
-                } else {
-                    "Proto: Telnet"
-                }
-            }
-        };
-        let color_label = format!("Color: {}", tab_color_label(editor.tab_color));
-        let jump_label = match editor.jump_host {
-            None => "Jump: None".to_owned(),
-            Some(hop_id) => {
-                let hop_name = self
-                    .all_sessions
-                    .iter()
-                    .find(|s| s.id == hop_id)
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("Unknown");
-                format!("Jump: {hop_name}")
-            }
-        };
-
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .p(px(8.0))
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .child(div().text_xs().text_color(theme.foreground).child(heading))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("editor-toggle-proto")
-                            .xsmall()
-                            .secondary()
-                            .label(proto_label)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                if let Some(ed) = this.session_editor.as_mut() {
-                                    ed.protocol = if ed.protocol == ProtocolKind::Ssh {
-                                        ProtocolKind::LocalPty
-                                    } else {
-                                        ProtocolKind::Ssh
-                                    };
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("editor-toggle-color")
-                            .xsmall()
-                            .ghost()
-                            .label(color_label)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                if let Some(ed) = this.session_editor.as_mut() {
-                                    ed.tab_color = next_tab_color(ed.tab_color);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(Input::new(&editor.name).xsmall())
-            .child(Input::new(&editor.folder).xsmall());
-
-        if editor.protocol == ProtocolKind::Ssh {
-            form = form
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(4.0))
-                        .child(div().flex_1().child(Input::new(&editor.host).xsmall()))
-                        .child(div().w(px(64.0)).child(Input::new(&editor.port).xsmall())),
-                )
-                .child(Input::new(&editor.username).xsmall())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .child(
-                            Button::new("editor-toggle-auth")
-                                .xsmall()
-                                .secondary()
-                                .label(format!("Auth: {}", editor.auth_kind.label()))
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    if let Some(ed) = this.session_editor.as_mut() {
-                                        ed.auth_kind = ed.auth_kind.next();
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("editor-toggle-jump")
-                                .xsmall()
-                                .ghost()
-                                .label(jump_label)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.cycle_jump_host(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("editor-toggle-agent-fwd")
-                                .xsmall()
-                                .ghost()
-                                .label(if editor.forward_agent {
-                                    "FwdAgent: On"
-                                } else {
-                                    "FwdAgent: Off"
-                                })
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    if let Some(ed) = this.session_editor.as_mut() {
-                                        ed.forward_agent = !ed.forward_agent;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                );
-
-            if editor.auth_kind == AuthKind::PublicKey {
-                form = form.child(Input::new(&editor.identity_file).xsmall());
-            }
-            if editor.auth_kind != AuthKind::Agent {
-                form = form.child(Input::new(&editor.secret).xsmall().mask_toggle());
-            }
-            form = form.child(Input::new(&editor.keepalive).xsmall());
-        } else {
-            form = form.child(Input::new(&editor.host).xsmall());
-        }
-
-        form = form.child(Input::new(&editor.tags).xsmall()).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    Button::new("session-editor-save")
-                        .xsmall()
-                        .primary()
-                        .label("Save")
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.save_session_editor(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("session-editor-cancel")
-                        .xsmall()
-                        .ghost()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.close_session_editor(window, cx);
-                        })),
-                ),
-        );
-
-        Some(form)
-    }
-
     fn render_tree_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         if self.rows.is_empty() {
@@ -2251,15 +2235,17 @@ impl SessionManagerPanel {
                     list = list.child(
                         div()
                             .id(("session-item-row", idx))
+                            .group("session-row")
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
                             .pl(indent + px(6.0))
                             .pr(px(4.0))
                             .py(px(4.0))
-                            .rounded(px(4.0))
+                            .rounded(px(RADIUS_INPUT))
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(theme.transparent)
+                            .hover(|style| style.bg(theme.muted).border_color(theme.border))
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 if ev.click_count() >= 2 {
                                     this.launch_session(launch_id, window, cx);
@@ -2283,12 +2269,20 @@ impl SessionManagerPanel {
                                             .child(div().size(px(7.0)).rounded_full().bg(dot_color))
                                             .child(
                                                 div()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.muted)
+                                                    .border_1()
+                                                    .border_color(theme.border)
                                                     .text_xs()
-                                                    .text_color(theme.accent_foreground)
+                                                    .text_color(theme.muted_foreground)
                                                     .child(proto_badge),
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
                                                     .text_xs()
                                                     .text_color(theme.foreground)
                                                     .child(profile.name.clone()),
@@ -2323,11 +2317,14 @@ impl SessionManagerPanel {
                                             .flex_row()
                                             .items_center()
                                             .gap(px(2.0))
+                                            .opacity(0.0)
+                                            .group_hover("session-row", |style| style.opacity(1.0))
                                             .child(
                                                 Button::new(("session-edit", idx))
                                                     .xsmall()
                                                     .ghost()
-                                                    .label("Edit")
+                                                    .icon(IconName::Pencil)
+                                                    .tooltip("Edit session")
                                                     .on_click(cx.listener(
                                                         move |this, _ev, window, cx| {
                                                             this.open_session_editor(
@@ -2342,7 +2339,8 @@ impl SessionManagerPanel {
                                                 Button::new(("session-dup", idx))
                                                     .xsmall()
                                                     .ghost()
-                                                    .label("Dup")
+                                                    .icon(IconName::Copy)
+                                                    .tooltip("Duplicate session")
                                                     .on_click(cx.listener(
                                                         move |this, _ev, _window, cx| {
                                                             this.clone_session(clone_id, cx);
@@ -2353,7 +2351,8 @@ impl SessionManagerPanel {
                                                 Button::new(("session-move", idx))
                                                     .xsmall()
                                                     .ghost()
-                                                    .label("Move")
+                                                    .icon(IconName::FolderInput)
+                                                    .tooltip("Move session")
                                                     .on_click(cx.listener(
                                                         move |this, _ev, window, cx| {
                                                             this.open_folder_editor(
@@ -2373,7 +2372,8 @@ impl SessionManagerPanel {
                                                 Button::new(("session-del", idx))
                                                     .xsmall()
                                                     .ghost()
-                                                    .label("Del")
+                                                    .icon(IconName::Trash)
+                                                    .tooltip("Delete session")
                                                     .on_click(cx.listener(
                                                         move |this, _ev, _window, cx| {
                                                             this.delete_session(&del_profile, cx);
@@ -2448,9 +2448,6 @@ impl Render for SessionManagerPanel {
         }
         if let Some(folder_editor) = self.render_folder_editor(cx) {
             root = root.child(folder_editor);
-        }
-        if let Some(session_editor) = self.render_session_editor(cx) {
-            root = root.child(session_editor);
         }
 
         root.child(self.render_tree_rows(cx))

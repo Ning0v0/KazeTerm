@@ -109,27 +109,27 @@ impl TerminalPalette {
     /// Atom OneDark inspired palette (`OneDark`).
     pub fn one_dark() -> Self {
         Self {
-            background: rgb(0x1E2127).into(),
-            foreground: rgb(0xABB2BF).into(),
-            cursor: rgb(0x528BFF).into(),
-            selection_bg: rgb(0x3E4451).into(),
+            background: rgb(0x0D1017).into(),
+            foreground: rgb(0xD7DBE0).into(),
+            cursor: rgb(0x4F8BFF).into(),
+            selection_bg: rgb(0x1B2436).into(),
             ansi: [
-                rgb(0x282C34).into(), // 0: Black
-                rgb(0xE06C75).into(), // 1: Red
-                rgb(0x98C379).into(), // 2: Green
+                rgb(0x0D1017).into(), // 0: Black
+                rgb(0xF85149).into(), // 1: Red
+                rgb(0x3FB950).into(), // 2: Green
                 rgb(0xE5C07B).into(), // 3: Yellow
-                rgb(0x61AFEF).into(), // 4: Blue
+                rgb(0x4F8BFF).into(), // 4: Blue
                 rgb(0xC678DD).into(), // 5: Magenta
                 rgb(0x56B6C2).into(), // 6: Cyan
-                rgb(0xABB2BF).into(), // 7: White
+                rgb(0xD7DBE0).into(), // 7: White
                 rgb(0x5C6370).into(), // 8: Bright Black
-                rgb(0xE06C75).into(), // 9: Bright Red
-                rgb(0x98C379).into(), // 10: Bright Green
+                rgb(0xFF7B72).into(), // 9: Bright Red
+                rgb(0x56D364).into(), // 10: Bright Green
                 rgb(0xE5C07B).into(), // 11: Bright Yellow
-                rgb(0x61AFEF).into(), // 12: Bright Blue
-                rgb(0xC678DD).into(), // 13: Bright Magenta
-                rgb(0x56B6C2).into(), // 14: Bright Cyan
-                rgb(0xFFFFFF).into(), // 15: Bright White
+                rgb(0x79B8FF).into(), // 12: Bright Blue
+                rgb(0xD2A8FF).into(), // 13: Bright Magenta
+                rgb(0x56D4DD).into(), // 14: Bright Cyan
+                rgb(0xF0F6FC).into(), // 15: Bright White
             ],
         }
     }
@@ -343,6 +343,18 @@ pub fn coalesce_row_backgrounds_with_highlights(
 mod tests {
     use super::*;
     use term_engine::{CellFlags, GridPoint};
+
+    #[test]
+    fn one_dark_uses_direction_a_terminal_surface() {
+        let palette = TerminalPalette::one_dark();
+        assert_eq!(palette.background, rgb_bytes(0x0D, 0x10, 0x17));
+        assert_eq!(palette.foreground, rgb_bytes(0xD7, 0xDB, 0xE0));
+        assert_eq!(palette.cursor, rgb_bytes(0x4F, 0x8B, 0xFF));
+        assert_eq!(palette.ansi[1], rgb_bytes(0xF8, 0x51, 0x49));
+        assert_eq!(palette.ansi[2], rgb_bytes(0x3F, 0xB9, 0x50));
+        assert_eq!(palette.ansi[3], rgb_bytes(0xE5, 0xC0, 0x7B));
+        assert_eq!(palette.ansi[4], rgb_bytes(0x4F, 0x8B, 0xFF));
+    }
 
     #[test]
     fn resolves_named_indexed_and_rgb_colors() {

@@ -13,10 +13,11 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
     },
-    div, px, rgb,
+    div, px,
 };
 use term_engine::{CommandBlock, TerminalEngine};
 
+use crate::theme::RADIUS_INPUT;
 use crate::workspace::WorkspaceView;
 use crate::workspace::intelligence_state::WorkspaceIntelligenceHandle;
 use crate::workspace::layout::PANEL_OUTLINE;
@@ -247,11 +248,16 @@ impl Panel for HistoryOutlinePanel {
     }
 }
 
-fn exit_status_badge(block: &CommandBlock, danger: Hsla) -> (String, Hsla) {
+fn exit_status_badge(
+    block: &CommandBlock,
+    success: Hsla,
+    danger: Hsla,
+    warning: Hsla,
+) -> (String, Hsla) {
     match block.exit_code {
-        Some(0) => ("✓".to_owned(), rgb(0x2EA043).into()),
+        Some(0) => ("✓".to_owned(), success),
         Some(code) => (format!("✗ {code}"), danger),
-        None => ("●".to_owned(), rgb(0xD29922).into()),
+        None => ("●".to_owned(), warning),
     }
 }
 
@@ -320,7 +326,7 @@ impl Render for HistoryOutlinePanel {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .rounded(px(4.0))
+            .rounded(px(RADIUS_INPUT))
             .border_1()
             .border_color(border)
             .p(px(4.0));
@@ -349,7 +355,12 @@ impl Render for HistoryOutlinePanel {
                 let block_id = block.id;
                 let is_selected = self.snapshot.selected_block_id == Some(block_id);
                 let row_bg = if is_selected { accent } else { secondary };
-                let (status_label, status_color) = exit_status_badge(block, danger);
+                let (status_label, status_color) = exit_status_badge(
+                    block,
+                    theme.success_foreground,
+                    danger,
+                    theme.warning_foreground,
+                );
                 let line_num = self.snapshot.display_line_number(block);
                 let cmd_label = if block.command_preview.trim().is_empty() {
                     "(command)".to_owned()
@@ -416,6 +427,12 @@ impl Render for HistoryOutlinePanel {
                                     .overflow_hidden()
                                     .child(
                                         div()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(secondary)
                                             .text_xs()
                                             .text_color(status_color)
                                             .child(status_label),
@@ -439,7 +456,7 @@ impl Render for HistoryOutlinePanel {
                     div()
                         .id(("outline-block-card", idx))
                         .p(px(5.0))
-                        .rounded(px(4.0))
+                        .rounded(px(RADIUS_INPUT))
                         .border_1()
                         .border_color(border)
                         .bg(row_bg)
@@ -459,6 +476,7 @@ impl Render for HistoryOutlinePanel {
             .flex_col()
             .gap(px(6.0))
             .overflow_hidden()
+            .bg(secondary)
             .child(header)
             .child(list)
     }

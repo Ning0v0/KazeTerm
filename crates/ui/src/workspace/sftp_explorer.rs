@@ -9,6 +9,7 @@ use std::time::Duration;
 use core_types::{
     FilePermissions, SessionId, SessionTransport, SftpClient, SftpEntry, SftpFileType,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
     Focusable, Global, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
@@ -1412,6 +1413,7 @@ impl Render for SftpExplorerPanel {
         let secondary = theme.secondary;
         let success_fg = theme.success_foreground;
         let transparent = theme.transparent;
+        let sidebar = theme.sidebar;
 
         let snapshot = self
             .sftp_ctx
@@ -1500,12 +1502,16 @@ impl Render for SftpExplorerPanel {
                     selected_entry.is_some_and(|e| e.file_type != SftpFileType::Directory);
                 let follow_enabled = self.sftp_ctx.as_ref().is_none_or(|c| c.follow_cwd());
                 let follow_btn = {
-                    let btn = Button::new("sftp-nav-follow").xsmall();
+                    let btn = Button::new("sftp-nav-follow")
+                        .xsmall()
+                        .icon(IconName::Link)
+                        .label("Follow CWD");
                     if follow_enabled {
-                        btn.secondary().label("Follow: ON")
+                        btn.secondary()
                     } else {
-                        btn.ghost().label("Follow: OFF")
+                        btn.ghost()
                     }
+                    .tooltip("Follow terminal working directory")
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.toggle_follow_cwd(cx);
                     }))
@@ -1514,8 +1520,9 @@ impl Render for SftpExplorerPanel {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .overflow_hidden()
+                    .bg(sidebar)
                     .child(
                         div()
                             .flex()
@@ -1539,7 +1546,8 @@ impl Render for SftpExplorerPanel {
                                 Button::new("sftp-nav-up")
                                     .xsmall()
                                     .ghost()
-                                    .label("Up")
+                                    .icon(IconName::ArrowUp)
+                                    .tooltip("Parent directory")
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         let parent = parent_remote_path(&this.current_path);
                                         this.navigate_to(parent, false, cx);
@@ -1549,17 +1557,34 @@ impl Render for SftpExplorerPanel {
                                 Button::new("sftp-nav-home")
                                     .xsmall()
                                     .ghost()
-                                    .label("Home")
+                                    .icon(IconName::House)
+                                    .tooltip("Home directory")
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.navigate_to(".".to_owned(), true, cx);
                                     })),
                             )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.path_input).xsmall().w_full()),
+                            )
+                            .child(follow_btn),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_nowrap()
+                            .items_center()
+                            .gap(px(4.0))
                             .child({
                                 let client_ref = Arc::clone(&client);
                                 Button::new("sftp-nav-refresh")
                                     .xsmall()
                                     .ghost()
-                                    .label("Refresh")
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("Refresh directory")
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.fetch_directory(
                                             session_id,
@@ -1569,19 +1594,11 @@ impl Render for SftpExplorerPanel {
                                         );
                                     }))
                             })
-                            .child(follow_btn),
-                    )
-                    .child(Input::new(&self.path_input).xsmall())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(4.0))
                             .child(
                                 Button::new("sftp-act-upload")
                                     .xsmall()
                                     .primary()
+                                    .icon(IconName::Upload)
                                     .label("Upload")
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.prompt_upload(cx);
@@ -1591,6 +1608,7 @@ impl Render for SftpExplorerPanel {
                                 Button::new("sftp-act-mkdir")
                                     .xsmall()
                                     .ghost()
+                                    .icon(IconName::FolderPlus)
                                     .label("+ Dir")
                                     .on_click(cx.listener(|this, _ev, win, cx| {
                                         this.open_mkdir_drawer(win, cx);

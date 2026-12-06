@@ -19,6 +19,7 @@ use gpui_kit::{
 use intelligence::{HistoryEntry, Snippet, SnippetDraft, TemplateVar, extract_template_vars};
 use uuid::Uuid;
 
+use crate::theme::RADIUS_INPUT;
 use crate::workspace::WorkspaceView;
 use crate::workspace::intelligence_state::{WorkspaceIntelligence, WorkspaceIntelligenceHandle};
 use crate::workspace::layout::PANEL_QUICK_BAR;
@@ -530,6 +531,7 @@ impl Render for SnippetsPanel {
             .flex_col()
             .gap(px(6.0))
             .overflow_hidden()
+            .bg(secondary)
             .child(tab_header)
             .child(Input::new(&self.search_input).xsmall());
 
@@ -542,7 +544,7 @@ impl Render for SnippetsPanel {
                 div()
                     .px(px(6.0))
                     .py(px(4.0))
-                    .rounded(px(4.0))
+                    .rounded(px(RADIUS_INPUT))
                     .border_1()
                     .border_color(border)
                     .text_xs()
@@ -613,7 +615,7 @@ impl Render for SnippetsPanel {
             root = root.child(
                 div()
                     .p(px(6.0))
-                    .rounded(px(4.0))
+                    .rounded(px(RADIUS_INPUT))
                     .border_1()
                     .border_color(border)
                     .bg(secondary)
@@ -676,7 +678,7 @@ impl Render for SnippetsPanel {
 
             let mut box_el = div()
                 .p(px(6.0))
-                .rounded(px(4.0))
+                .rounded(px(RADIUS_INPUT))
                 .border_1()
                 .border_color(border)
                 .bg(secondary)
@@ -742,7 +744,7 @@ impl Render for SnippetsPanel {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .rounded(px(4.0))
+            .rounded(px(RADIUS_INPUT))
             .border_1()
             .border_color(border)
             .p(px(4.0));
@@ -772,7 +774,7 @@ impl Render for SnippetsPanel {
                         div()
                             .id(("snippet-row", idx))
                             .p(px(6.0))
-                            .rounded(px(4.0))
+                            .rounded(px(RADIUS_INPUT))
                             .border_1()
                             .border_color(border)
                             .bg(secondary)
@@ -895,7 +897,7 @@ impl Render for SnippetsPanel {
                     div()
                         .id(("history-row", idx))
                         .p(px(6.0))
-                        .rounded(px(4.0))
+                        .rounded(px(RADIUS_INPUT))
                         .border_1()
                         .border_color(border)
                         .bg(secondary)
