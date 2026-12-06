@@ -13,19 +13,19 @@ use core_types::{
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Global, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
-    Window,
+    Global, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        button::{Button, ButtonCustomVariant, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, rgb,
 };
 use vault::{
     FolderNode, ImportReport, SessionTree, VaultStatus, VaultStore, format_folder_path,
@@ -1673,23 +1673,20 @@ impl SessionManagerPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pb(px(8.0))
-            .border_b_1()
-            .border_color(theme.border)
+            .gap(px(10.0))
             .child(
                 div()
-                    .h(px(28.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(4.0))
-                    .px(px(8.0))
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
                     .rounded(px(RADIUS_INPUT))
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.background)
+                    .bg(theme.muted)
                     .child(
                         div()
                             .flex()
@@ -1699,9 +1696,15 @@ impl SessionManagerPanel {
                             .child(
                                 Icon::new(vault_icon)
                                     .size(px(13.0))
-                                    .text_color(status_color),
+                                    .text_color(theme.muted_foreground),
                             )
-                            .child(div().text_xs().text_color(status_color).child(status_label)),
+                            .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(status_label),
+                            ),
                     )
                     .child(
                         div()
@@ -1728,7 +1731,7 @@ impl SessionManagerPanel {
                             .child(
                                 Button::new("sessions-vault-toggle")
                                     .xsmall()
-                                    .secondary()
+                                    .ghost()
                                     .label(vault_btn_label)
                                     .on_click(cx.listener(|this, _ev, window, cx| {
                                         if this.vault_status == VaultStatus::Unlocked {
@@ -1746,11 +1749,20 @@ impl SessionManagerPanel {
                     .flex_row()
                     .flex_nowrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
                         Button::new("sessions-new-session")
                             .xsmall()
-                            .primary()
+                            .h(px(26.0))
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(theme.primary)
+                                    .foreground(theme.primary)
+                                    .hover(Hsla {
+                                        a: 0.18,
+                                        ..theme.primary
+                                    }),
+                            )
                             .icon(IconName::Plus)
                             .label("Session")
                             .on_click(cx.listener(|this, _ev, window, cx| {
@@ -1760,6 +1772,7 @@ impl SessionManagerPanel {
                     .child(
                         Button::new("sessions-new-folder")
                             .xsmall()
+                            .h(px(26.0))
                             .ghost()
                             .icon(IconName::FolderPlus)
                             .label("Folder")
@@ -1776,7 +1789,8 @@ impl SessionManagerPanel {
                     .child(
                         Button::new("sessions-import-menu")
                             .xsmall()
-                            .secondary()
+                            .h(px(26.0))
+                            .ghost()
                             .icon(IconName::FolderOpen)
                             .label("Import")
                             .dropdown_menu(move |menu, _window, _cx| {
@@ -1813,7 +1827,22 @@ impl SessionManagerPanel {
                             }),
                     ),
             )
-            .child(Input::new(&self.search_input).xsmall().cleanable(true))
+            .child(
+                Input::new(&self.search_input)
+                    .xsmall()
+                    .h(px(28.0))
+                    .w_full()
+                    .rounded(px(RADIUS_INPUT))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size(px(13.0))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .cleanable(true),
+            )
     }
 
     fn render_tag_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -2238,10 +2267,10 @@ impl SessionManagerPanel {
                             .group("session-row")
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
-                            .pl(indent + px(6.0))
-                            .pr(px(4.0))
-                            .py(px(4.0))
+                            .gap(px(4.0))
+                            .px(px(10.0))
+                            .pl(indent + px(10.0))
+                            .py(px(8.0))
                             .rounded(px(RADIUS_INPUT))
                             .border_1()
                             .border_color(theme.transparent)
@@ -2256,46 +2285,26 @@ impl SessionManagerPanel {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .gap(px(4.0))
+                                    .gap(px(6.0))
+                                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .child(div().size(px(7.0)).rounded_full().bg(dot_color))
-                                            .child(
-                                                div()
-                                                    .px(px(4.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(theme.muted)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(proto_badge),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .text_xs()
-                                                    .text_color(theme.foreground)
-                                                    .child(profile.name.clone()),
-                                            ),
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(Hsla::from(rgb(0x1F2736)))
+                                            .text_size(px(10.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(proto_badge),
                                     )
                                     .child(
-                                        Button::new(("session-go", idx))
-                                            .xsmall()
-                                            .secondary()
-                                            .label("Go")
-                                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                                this.launch_session(go_id, window, cx);
-                                            })),
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.foreground)
+                                            .child(profile.name.clone()),
                                     ),
                             )
                             .child(
@@ -2305,9 +2314,13 @@ impl SessionManagerPanel {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(4.0))
+                                    .pl(px(12.0))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_size(px(11.0))
                                             .text_color(theme.muted_foreground)
                                             .child(subtitle),
                                     )
@@ -2319,6 +2332,18 @@ impl SessionManagerPanel {
                                             .gap(px(2.0))
                                             .opacity(0.0)
                                             .group_hover("session-row", |style| style.opacity(1.0))
+                                            .child(
+                                                Button::new(("session-go", idx))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Play)
+                                                    .tooltip("Open session")
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, window, cx| {
+                                                            this.launch_session(go_id, window, cx);
+                                                        },
+                                                    )),
+                                            )
                                             .child(
                                                 Button::new(("session-edit", idx))
                                                     .xsmall()
@@ -2433,7 +2458,9 @@ impl Render for SessionManagerPanel {
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(10.0))
             .overflow_hidden()
             .child(self.render_header(cx));
 

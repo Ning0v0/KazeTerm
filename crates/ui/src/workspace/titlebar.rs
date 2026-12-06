@@ -3,14 +3,14 @@
 use core_types::TabColor;
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
     component::{
         ActiveTheme as _, Icon, Sizable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         dock::DockPlacement,
     },
-    div, px,
+    div, px, rgb,
 };
 
 use crate::keybindings::{CommandId, display_shortcut};
@@ -35,7 +35,12 @@ fn icon_button(
     tooltip: impl Into<gpui_kit::SharedString>,
     active: bool,
 ) -> Button {
-    let btn = Button::new(id).xsmall().icon(icon).tooltip(tooltip);
+    let btn = Button::new(id)
+        .xsmall()
+        .w(px(26.0))
+        .h(px(26.0))
+        .icon(icon)
+        .tooltip(tooltip);
     if active { btn.secondary() } else { btn.ghost() }
 }
 
@@ -49,7 +54,6 @@ pub fn render_workspace_titlebar(
     let muted = theme.muted_foreground;
     let border = theme.border;
     let panel = theme.secondary;
-    let elevated = theme.muted;
     let accent = theme.primary;
 
     let tab_color_name = tab_color_label(state.active_tab_color);
@@ -89,7 +93,9 @@ pub fn render_workspace_titlebar(
         .child(
             Button::new("titlebar-new-tab")
                 .xsmall()
-                .primary()
+                .w(px(26.0))
+                .h(px(26.0))
+                .ghost()
                 .icon(IconName::Plus)
                 .tooltip("New Tab")
                 .on_click(cx.listener(|this, _ev, window, cx| {
@@ -108,7 +114,8 @@ pub fn render_workspace_titlebar(
                 .id("titlebar-command-pill")
                 .h(px(26.0))
                 .w_full()
-                .max_w(px(460.0))
+                .min_w(px(320.0))
+                .max_w(px(380.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -117,7 +124,7 @@ pub fn render_workspace_titlebar(
                 .rounded(px(RADIUS_INPUT))
                 .border_1()
                 .border_color(border)
-                .bg(elevated)
+                .bg(Hsla::from(rgb(0x161B26)))
                 .cursor_pointer()
                 .hover(|style| style.bg(panel).border_color(accent))
                 .on_click(cx.listener(|this, _ev, window, cx| {
@@ -140,12 +147,14 @@ pub fn render_workspace_titlebar(
                         .rounded(px(4.0))
                         .border_1()
                         .border_color(border)
-                        .bg(panel)
+                        .bg(Hsla::from(rgb(0x1F2636)))
                         .text_xs()
                         .text_color(muted)
                         .child(palette_label),
                 ),
         );
+
+    let sep = || div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(border);
 
     let right = div()
         .flex()
@@ -173,9 +182,12 @@ pub fn render_workspace_titlebar(
                 }),
             ),
         )
+        .child(sep())
         .child(
             Button::new("titlebar-tab-color")
                 .xsmall()
+                .w(px(26.0))
+                .h(px(26.0))
                 .ghost()
                 .tooltip(format!("Tab color: {tab_color_name}"))
                 .child(div().size(px(8.0)).rounded_full().bg(tab_dot))
@@ -240,6 +252,7 @@ pub fn render_workspace_titlebar(
                 this.toggle_dock(DockPlacement::Right, window, cx);
             })),
         )
+        .child(sep())
         .child(
             icon_button(
                 "titlebar-reset-layout",

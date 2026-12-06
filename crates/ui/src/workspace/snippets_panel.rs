@@ -532,6 +532,7 @@ impl Render for SnippetsPanel {
             .gap(px(6.0))
             .overflow_hidden()
             .bg(secondary)
+            .p(px(8.0))
             .child(tab_header)
             .child(Input::new(&self.search_input).xsmall());
 

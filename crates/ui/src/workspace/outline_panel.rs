@@ -477,6 +477,7 @@ impl Render for HistoryOutlinePanel {
             .gap(px(6.0))
             .overflow_hidden()
             .bg(secondary)
+            .p(px(8.0))
             .child(header)
             .child(list)
     }

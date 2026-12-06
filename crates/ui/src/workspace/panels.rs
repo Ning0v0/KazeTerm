@@ -496,35 +496,39 @@ impl Panel for TerminalPanel {
         Some(self.title.clone())
     }
 
-    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        match self.tab_color {
-            Some(color) => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .size(px(8.0))
-                        .rounded_full()
-                        .bg(tab_color_to_hsla(color)),
-                )
-                .child(self.title.clone()),
-            None => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(self.title.clone()),
+    fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let indicator = self
+            .tab_color
+            .map(tab_color_to_hsla)
+            .unwrap_or_else(|| cx.theme().primary);
+        let dot_color = self
+            .tab_color
+            .map(tab_color_to_hsla)
+            .unwrap_or(cx.theme().muted_foreground);
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(4.0));
+        if self.is_active {
+            row = row.child(div().w(px(2.0)).h(px(14.0)).rounded(px(1.0)).bg(indicator));
         }
+        row.child(div().size(px(6.0)).rounded_full().bg(dot_color))
+            .child(self.title.clone())
     }
 
     fn title_style(&self, cx: &App) -> Option<TitleStyle> {
-        self.tab_color.map(|color| {
-            let mut tint = tab_color_to_hsla(color);
-            tint.a = 0.16;
+        let theme = cx.theme();
+        Some(if self.is_active {
             TitleStyle {
-                background: tint,
-                foreground: cx.theme().foreground,
+                background: theme.tab_active,
+                foreground: theme.tab_active_foreground,
+            }
+        } else {
+            TitleStyle {
+                background: theme.tab_bar,
+                foreground: theme.tab_foreground,
             }
         })
     }

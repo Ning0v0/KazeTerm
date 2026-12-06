@@ -1523,6 +1523,8 @@ impl Render for SftpExplorerPanel {
                     .gap(px(8.0))
                     .overflow_hidden()
                     .bg(sidebar)
+                    .px(px(8.0))
+                    .py(px(6.0))
                     .child(
                         div()
                             .flex()

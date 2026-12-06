@@ -7,7 +7,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, component::ActiveTheme as _, div, px, rgb,
 };
 
-use crate::theme::RADIUS_INPUT;
+use crate::theme::{DIRECTION_A_DEV, DIRECTION_A_STAGING, RADIUS_INPUT};
 use crate::workspace::WorkspaceView;
 
 const SPARKLINE_MAX_BARS: usize = 16;
@@ -194,6 +194,37 @@ fn status_chip(
         .child(label)
 }
 
+fn status_dot_chip(
+    label: &'static str,
+    active: bool,
+    border: Hsla,
+    elevated: Hsla,
+    success: Hsla,
+    muted_fg: Hsla,
+    foreground: Hsla,
+) -> gpui_kit::Div {
+    div()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(RADIUS_INPUT))
+        .border_1()
+        .border_color(border)
+        .bg(elevated)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_xs()
+        .text_color(foreground)
+        .child(
+            div()
+                .size(px(6.0))
+                .rounded_full()
+                .bg(if active { success } else { muted_fg }),
+        )
+        .child(label)
+}
+
 fn render_remote_metrics_strip(
     metrics: &RemoteMetricsSummary,
     border: Hsla,
@@ -201,8 +232,8 @@ fn render_remote_metrics_strip(
     danger: Hsla,
 ) -> gpui_kit::Div {
     let cpu_color: Hsla = match cpu_severity(metrics.cpu_percent) {
-        MetricSeverity::Normal => rgb(0x2EA043).into(),
-        MetricSeverity::Warning => rgb(0xD29922).into(),
+        MetricSeverity::Normal => rgb(DIRECTION_A_DEV).into(),
+        MetricSeverity::Warning => rgb(DIRECTION_A_STAGING).into(),
         MetricSeverity::Critical => danger,
     };
 
@@ -219,7 +250,7 @@ fn render_remote_metrics_strip(
         .border_1()
         .border_color(border);
     for norm in bars {
-        let bar_h = 2.0 + norm * 10.0;
+        let bar_h = 3.0 + norm * 10.0;
         sparkline = sparkline.child(div().w(px(2.0)).h(px(bar_h)).bg(cpu_color));
     }
 
@@ -258,6 +289,9 @@ pub fn render_status_bar(
     let accent_fg = theme.accent_foreground;
     let transparent = theme.transparent;
     let danger = theme.danger;
+    let elevated = theme.muted;
+    let success = theme.success_foreground;
+    let foreground = theme.foreground;
 
     let grid_label = match snapshot.active_grid {
         Some((cols, rows)) => format!("{cols}×{rows}"),
@@ -287,23 +321,14 @@ pub fn render_status_bar(
         cwd_suffix,
         xfer_suffix
     );
-    let ac_label = if snapshot.autocomplete_enabled {
-        "AC: ON"
-    } else {
-        "AC: OFF"
-    };
-    let hl_label = if snapshot.keyword_highlighting_enabled {
-        "HL: ON"
-    } else {
-        "HL: OFF"
-    };
+    let ac_label = "AC";
+    let hl_label = "HL";
 
     let mut left_section = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(div().text_color(muted_fg).child("Docks:"))
         .child(status_chip(
             "L",
             snapshot.left_open,
@@ -333,14 +358,14 @@ pub fn render_status_bar(
         ))
         .child(div().w(px(1.0)).h(px(12.0)).mx(px(4.0)).bg(border))
         .child(
-            status_chip(
+            status_dot_chip(
                 ac_label,
                 snapshot.autocomplete_enabled,
                 border,
-                accent,
-                accent_fg,
+                elevated,
+                success,
                 muted_fg,
-                transparent,
+                foreground,
             )
             .id("statusbar-autocomplete-toggle")
             .cursor_pointer()
@@ -349,14 +374,14 @@ pub fn render_status_bar(
             })),
         )
         .child(
-            status_chip(
+            status_dot_chip(
                 hl_label,
                 snapshot.keyword_highlighting_enabled,
                 border,
-                accent,
-                accent_fg,
+                elevated,
+                success,
                 muted_fg,
-                transparent,
+                foreground,
             )
             .id("statusbar-highlight-toggle")
             .cursor_pointer()
