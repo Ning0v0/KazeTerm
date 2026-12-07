@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M6 In Progress (Task 1 Complete: `SerialTransport` & `TelnetTransport` with Direction A UI wiring -> Next: Zmodem, Expect login automation & asciinema/plain-text session recording)
+* **Current Stage**: M6 In Progress (Tasks 1–2 Complete: Serial/Telnet + Zmodem `rz`/`sz`, Expect login automation & plain-text/asciinema v2 session recording -> Next: 6-target cross-platform regression tests)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -54,7 +54,7 @@
 ## M6: Protocol Completion, Endurance Stress Testing & 6-Platform Packaging
 
 * [x] Implement `SerialTransport` (baud rate / parity / flow control settings) and `TelnetTransport` (IAC state machine).
-* [ ] Implement Zmodem (`rz`/`sz`) protocol detection and transfer, Expect-style login automation rules, and plain-text / asciinema session recording.
+* [x] Implement Zmodem (`rz`/`sz`) protocol detection and transfer, Expect-style login automation rules, and plain-text / asciinema session recording.
 * [ ] Run full 6-target cross-platform regression tests (including Wayland / X11, macOS Apple Silicon ProMotion 120Hz, and Windows ARM64 DirectWrite IME).
 * [ ] Complete automated release pipelines: Windows MSI (WiX) + Portable ZIP, macOS Universal/split signed & notarized DMG, and Linux AppImage + `.deb` + `.rpm`.
 
@@ -589,3 +589,19 @@
   * Wired launching both protocols non-blockingly in `WorkspaceView::launch_session` via shared `attach_async_transport` (`spawn_blocking` for Serial open, Tokio `spawn` for Telnet connect).
 * **Verification**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`167` passed, `0` failed, `1` ignored; Telnet loopback test runs outside macOS sandbox), `bash scripts/ci/pure-rust-policy.sh` (`3088` entries across 6 targets, zero `libudev` on Linux x64/ARM64), `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, and `cargo run -p desktop -- --smoke-check` all exited `0`.
 * **Next task**: M6 Task 2 — Implement Zmodem (`rz`/`sz`) protocol detection and transfer, Expect-style login automation rules, and plain-text / asciinema session recording.
+
+### 2026-12-07 — M6 Task 2: Pure-Rust Zmodem (`rz`/`sz`), Expect Automation & Session Recording
+* **Core types (`crates/core-types/src/secret.rs`, `session.rs`, `lib.rs`)**:
+  * Added `ExpectResponse` (`Zeroize`, `ZeroizeOnDrop`, redacted `Debug` printing `"[REDACTED]"`) and `ExpectRule` (`#[serde(skip)] pub response: ExpectResponse`, `has_stored_response`, `is_regex`, `send_newline`, `once`, `delay_ms`, `enabled`), plus backward-compatible `SessionProfile.expect_rules` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`).
+  * Added `RecordingFormat` (`PlainText`, `AsciinemaV2`), `RecordingMetadata`, `RecordingStatus`, `ZmodemDirection` (`Receive`, `Send`), `ZmodemState` (`Detecting`, `Negotiating`, `Transferring`, `Completed`, `Cancelled`, `Failed`), and `ZmodemProgress`.
+* **Session recorder (`crates/term-engine/src/recorder.rs`, `lib.rs`)**:
+  * Implemented `AnsiStripper`, `strip_ansi_bytes`, `RecordingSummary`, `SessionRecorder`, and `default_recording_path`, supporting ANSI-stripped `PlainText` logs and valid asciinema v2 `.cast` JSONL headers plus monotonically timestamped output (`"o"`) and resize (`"r"`) events.
+* **Expect login automation (`crates/intelligence/src/expect.rs`, `lib.rs`)**:
+  * Implemented `ExpectError`, `ExpectAction` (`Zeroizing<Vec<u8>>` with redacted `Debug`), and `ExpectEngine` matching literal substrings and compiled `regex::Regex` patterns across a bounded ANSI-stripped rolling buffer, honoring `once`, `delay_ms`, and `send_newline`.
+* **Pure-Rust Zmodem (`crates/protocol/src/zmodem.rs`, `local_pty.rs`, `lib.rs`)**:
+  * Implemented `crc16_zmodem`, `crc32_zmodem`, `zdle_encode`, `zdle_decode`, `ZmodemHeader` (`ZHEX`/`ZBIN`/`ZBIN32`), `encode_subpacket`, streaming `ZmodemDetector` (`ZRQINIT`/`ZRINIT`), `ZmodemChannel`, `TransportZmodemChannel`, `ChannelZmodemIo`, `receive_zmodem`, `send_zmodem`, and `ZMODEM_CANCEL_SEQ` (`CAN * 5` abort), with zero C-sys crates.
+* **UI wiring (`crates/ui/src/terminal_view.rs`, `workspace/{mod.rs,panels.rs,session_launcher.rs,session_manager.rs,status_bar.rs,command_palette.rs}`)**:
+  * Wired `ExpectEngine`, `SessionRecorder` (including off-thread `spawn_blocking` resize/output/finish handling), and `ZmodemDetector` into `spawn_session_pump_with_options`, with GPUI file-picker support (`ZmodemSendPicker`) for `rz` uploads and default Downloads directory targeting (`default_downloads_dir`) for `sz` receives.
+  * Added `resolve_expect_rules`, encrypted Vault secret persistence keyed by `rule.id` (cleaned up on rule removal / session delete / lock), Direction A `REC` and clickable `ZMODEM` cancel status-bar pills, Command Palette `RecordingAction` items, and a collapsible Direction A `EXPECT / AUTO-LOGIN` rule editor inside the 520px session modal.
+* **Verification**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`180` passed, `0` failed, `1` ignored; Telnet loopback test runs outside macOS sandbox), `bash scripts/ci/pure-rust-policy.sh` (`3088` target-crate entries scanned across 6 targets, zero forbidden crates), `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, and `cargo run -p desktop -- --smoke-check` all exited `0`.
+* **Next task**: M6 Task 3 — Run full 6-target cross-platform regression tests (including Wayland / X11, macOS Apple Silicon ProMotion 120Hz, and Windows ARM64 DirectWrite IME).

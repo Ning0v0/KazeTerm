@@ -6,6 +6,7 @@ pub mod events;
 pub mod highlight;
 pub mod osc133;
 pub mod osc7;
+pub mod recorder;
 pub mod snapshot;
 
 pub use config::{DEFAULT_SCROLLBACK_LINES, TerminalConfig};
@@ -19,6 +20,9 @@ pub use osc7::{MAX_OSC7_PAYLOAD_BYTES, Osc7Tracker, extract_cwd_from_prompt_line
 pub use osc133::{
     CommandBlock, MAX_COMMAND_BLOCKS, MAX_OSC133_PAYLOAD_BYTES, Osc133Event, Osc133Tracker,
     parse_osc133_payload,
+};
+pub use recorder::{
+    AnsiStripper, RecordingSummary, SessionRecorder, default_recording_path, strip_ansi_bytes,
 };
 pub use snapshot::{
     CellFlags, CursorShape, CursorState, GridPoint, SelectionBounds, SnapshotCell, TerminalColor,

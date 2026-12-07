@@ -5,27 +5,37 @@ use std::{
     collections::HashMap,
     hash::Hash,
     ops::Range,
+    path::PathBuf,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use core_types::{Bytes, ConnectionState, SessionEvent, SessionTransport, TerminalSize};
+use core_types::{
+    Bytes, ConnectionState, ExpectRule, RecordingFormat, RecordingStatus, SessionEvent,
+    SessionTransport, TerminalSize, ZmodemDirection, ZmodemProgress, ZmodemState,
+};
 use gpui_kit::{
     App, BorderStyle, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
     FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point, Render,
     ScrollDelta as GpuiScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, canvas, component::ActiveTheme as _, div, fill,
     outline, point, px, size,
 };
-use intelligence::CompletionKind;
-use protocol::SessionEventReceiver;
+use intelligence::{CompletionKind, ExpectEngine};
+use protocol::{
+    SessionEventReceiver, TransportZmodemChannel, ZMODEM_CANCEL_SEQ, ZmodemDetector,
+    ZmodemProgressCallback, receive_zmodem, send_zmodem,
+};
 use term_engine::{
     CellFlags, CellSide, CursorShape, HighlightEngine, HighlightStyle, ScrollDelta, SelectionKind,
-    TerminalColor, TerminalEngine, TerminalNamedColor, TerminalSnapshot,
+    SessionRecorder, TerminalColor, TerminalEngine, TerminalNamedColor, TerminalSnapshot,
 };
 
 use crate::{
@@ -82,6 +92,43 @@ pub fn encode_injected_command(command: &str, execute: bool) -> Vec<u8> {
 }
 
 pub type SessionStateHook = Arc<dyn Fn(&ConnectionState) + Send + Sync>;
+pub type ZmodemSendPicker =
+    Arc<dyn Fn() -> tokio::sync::oneshot::Receiver<Option<PathBuf>> + Send + Sync>;
+
+/// Default host directory for auto-received Zmodem (`sz`) files.
+pub fn default_downloads_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .unwrap_or_else(|| crate::workspace::layout::default_config_dir().join("downloads"))
+}
+
+/// Optional runtime hooks wired into [`spawn_session_pump_with_options`].
+#[derive(Clone)]
+pub struct SessionPumpOptions {
+    pub on_state_change: Option<SessionStateHook>,
+    pub expect_rules: Vec<ExpectRule>,
+    pub recorder: Arc<Mutex<Option<Arc<SessionRecorder>>>>,
+    pub zmodem_progress: Arc<Mutex<Option<ZmodemProgress>>>,
+    pub zmodem_cancel: Arc<AtomicBool>,
+    pub zmodem_send_picker: Option<ZmodemSendPicker>,
+    pub zmodem_download_dir: PathBuf,
+}
+
+impl Default for SessionPumpOptions {
+    fn default() -> Self {
+        Self {
+            on_state_change: None,
+            expect_rules: Vec::new(),
+            recorder: Arc::new(Mutex::new(None)),
+            zmodem_progress: Arc::new(Mutex::new(None)),
+            zmodem_cancel: Arc::new(AtomicBool::new(false)),
+            zmodem_send_picker: None,
+            zmodem_download_dir: default_downloads_dir(),
+        }
+    }
+}
 
 /// Spawn the background Tokio loop feeding PTY/SSH output into [`TerminalEngine`]
 /// and flushing terminal query replies (e.g. DSR `\x1b[6n`) back to the transport.
@@ -90,27 +137,188 @@ pub fn spawn_session_pump(
     transport: Arc<dyn SessionTransport>,
     events: SessionEventReceiver,
 ) -> tokio::task::JoinHandle<()> {
-    spawn_session_pump_with_state_hook(engine, transport, events, None)
+    spawn_session_pump_with_options(engine, transport, events, SessionPumpOptions::default())
 }
 
 /// Spawn the PTY/SSH output pump while invoking `on_state_change` on connection state transitions.
 pub fn spawn_session_pump_with_state_hook(
     engine: Arc<TerminalEngine>,
     transport: Arc<dyn SessionTransport>,
-    mut events: SessionEventReceiver,
+    events: SessionEventReceiver,
     on_state_change: Option<SessionStateHook>,
 ) -> tokio::task::JoinHandle<()> {
+    let options = SessionPumpOptions {
+        on_state_change,
+        ..SessionPumpOptions::default()
+    };
+    spawn_session_pump_with_options(engine, transport, events, options)
+}
+
+async fn process_normal_terminal_bytes(
+    bytes: &[u8],
+    engine: &Arc<TerminalEngine>,
+    transport: &Arc<dyn SessionTransport>,
+    recorder: &Arc<Mutex<Option<Arc<SessionRecorder>>>>,
+    expect_engine: &mut ExpectEngine,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    engine.feed_bytes(bytes);
+    for reply in engine.drain_pty_writes() {
+        let _ = transport.send_input(Bytes::from(reply)).await;
+    }
+    let active_recorder = recorder.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(rec) = active_recorder {
+        let _ = rec.record_output(bytes);
+    }
+    if expect_engine.is_active() {
+        let actions = expect_engine.feed_bytes(bytes);
+        for action in actions {
+            let tx = Arc::clone(transport);
+            tokio_handle().spawn(async move {
+                if action.delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(action.delay_ms)).await;
+                }
+                let _ = tx
+                    .send_input(Bytes::copy_from_slice(action.expose_bytes()))
+                    .await;
+            });
+        }
+    }
+}
+
+/// Spawn the background session I/O pump with Expect automation, Recording, and Zmodem hooks.
+pub fn spawn_session_pump_with_options(
+    engine: Arc<TerminalEngine>,
+    transport: Arc<dyn SessionTransport>,
+    mut events: SessionEventReceiver,
+    options: SessionPumpOptions,
+) -> tokio::task::JoinHandle<()> {
     tokio_handle().spawn(async move {
+        let mut expect_engine = ExpectEngine::new_lossy(options.expect_rules);
+        let mut zmodem_detector = ZmodemDetector::new();
+
         while let Some(event) = events.recv().await {
             match event {
                 SessionEvent::Output(bytes) => {
-                    engine.feed_bytes(&bytes);
-                    for reply in engine.drain_pty_writes() {
-                        let _ = transport.send_input(Bytes::from(reply)).await;
+                    let outcome = zmodem_detector.feed(&bytes);
+                    if !outcome.passthrough.is_empty() {
+                        process_normal_terminal_bytes(
+                            &outcome.passthrough,
+                            &engine,
+                            &transport,
+                            &options.recorder,
+                            &mut expect_engine,
+                        )
+                        .await;
+                    }
+
+                    if let Some(detected) = outcome.detected {
+                        options.zmodem_cancel.store(false, Ordering::Release);
+                        let progress_slot = Arc::clone(&options.zmodem_progress);
+                        *progress_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(ZmodemProgress {
+                                direction: detected.direction,
+                                file_name: "negotiating".to_owned(),
+                                bytes_transferred: 0,
+                                total_bytes: None,
+                                state: ZmodemState::Detecting,
+                            });
+
+                        let progress_cb: ZmodemProgressCallback = {
+                            let slot = Arc::clone(&progress_slot);
+                            Arc::new(move |prog| {
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(prog);
+                            })
+                        };
+
+                        let status_msg = match detected.direction {
+                            ZmodemDirection::Receive => {
+                                let mut channel = TransportZmodemChannel {
+                                    events: &mut events,
+                                    transport: &transport,
+                                    on_state_change: options.on_state_change.as_deref(),
+                                };
+                                match receive_zmodem(
+                                    &mut channel,
+                                    &detected.trigger_bytes,
+                                    &options.zmodem_download_dir,
+                                    &options.zmodem_cancel,
+                                    Some(&progress_cb),
+                                )
+                                .await
+                                {
+                                    Ok(files) if files.is_empty() => {
+                                        "\r\n[KazeTerm Zmodem] Transfer finished (0 files)\r\n"
+                                            .to_owned()
+                                    }
+                                    Ok(files) => {
+                                        let summary: Vec<String> = files
+                                            .into_iter()
+                                            .map(|f| {
+                                                format!(
+                                                    "{} ({} bytes -> {})",
+                                                    f.file_name,
+                                                    f.bytes,
+                                                    f.saved_path.display()
+                                                )
+                                            })
+                                            .collect();
+                                        format!(
+                                            "\r\n[KazeTerm Zmodem] Received {}\r\n",
+                                            summary.join(", ")
+                                        )
+                                    }
+                                    Err(err) => {
+                                        format!("\r\n[KazeTerm Zmodem] Receive stopped: {err}\r\n")
+                                    }
+                                }
+                            }
+                            ZmodemDirection::Send => {
+                                let selected_path = match &options.zmodem_send_picker {
+                                    Some(picker) => picker().await.ok().flatten(),
+                                    None => None,
+                                };
+                                if let Some(path) = selected_path {
+                                    let mut channel = TransportZmodemChannel {
+                                        events: &mut events,
+                                        transport: &transport,
+                                        on_state_change: options.on_state_change.as_deref(),
+                                    };
+                                    match send_zmodem(
+                                        &mut channel,
+                                        &detected.trigger_bytes,
+                                        &path,
+                                        &options.zmodem_cancel,
+                                        Some(&progress_cb),
+                                    )
+                                    .await
+                                    {
+                                        Ok(sent) => format!(
+                                            "\r\n[KazeTerm Zmodem] Sent {} ({} bytes)\r\n",
+                                            sent.file_name, sent.bytes
+                                        ),
+                                        Err(err) => {
+                                            format!("\r\n[KazeTerm Zmodem] Send stopped: {err}\r\n")
+                                        }
+                                    }
+                                } else {
+                                    let _ = transport
+                                        .send_input(Bytes::from_static(ZMODEM_CANCEL_SEQ))
+                                        .await;
+                                    "\r\n[KazeTerm Zmodem] Upload cancelled\r\n".to_owned()
+                                }
+                            }
+                        };
+
+                        *progress_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        zmodem_detector.reset();
+                        engine.feed_bytes(status_msg.as_bytes());
                     }
                 }
                 SessionEvent::StateChanged(state) => {
-                    if let Some(hook) = &on_state_change {
+                    if let Some(hook) = &options.on_state_change {
                         hook(&state);
                     }
                     if matches!(state, ConnectionState::Disconnected { .. }) {
@@ -527,7 +735,11 @@ pub struct TerminalView {
     highlight_enabled: bool,
     is_selecting: bool,
     scroll_pixel_remainder: f32,
+    recorder: Arc<Mutex<Option<Arc<SessionRecorder>>>>,
+    zmodem_progress: Arc<Mutex<Option<ZmodemProgress>>>,
+    zmodem_cancel: Arc<AtomicBool>,
     pump_task: tokio::task::JoinHandle<()>,
+    _zmodem_picker_task: Task<()>,
     _pacing_task: Task<()>,
 }
 
@@ -550,11 +762,61 @@ impl TerminalView {
         on_state_change: Option<SessionStateHook>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let pump_task = spawn_session_pump_with_state_hook(
+        Self::new_with_options(engine, transport, events, on_state_change, Vec::new(), cx)
+    }
+
+    /// Construct a [`TerminalView`] with reconnect hook and Expect login automation rules.
+    pub fn new_with_options(
+        engine: Arc<TerminalEngine>,
+        transport: Arc<dyn SessionTransport>,
+        events: SessionEventReceiver,
+        on_state_change: Option<SessionStateHook>,
+        expect_rules: Vec<ExpectRule>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let recorder = Arc::new(Mutex::new(None));
+        let zmodem_progress = Arc::new(Mutex::new(None));
+        let zmodem_cancel = Arc::new(AtomicBool::new(false));
+        let (zmodem_pick_tx, mut zmodem_pick_rx) =
+            tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<Option<PathBuf>>>();
+        let zmodem_picker_task = cx.spawn(async move |_this, cx| {
+            while let Some(reply_tx) = zmodem_pick_rx.recv().await {
+                let receiver = cx.update(|cx| {
+                    cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Select file to upload via Zmodem (rz)".into()),
+                    })
+                });
+                let picked = receiver
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .flatten()
+                    .and_then(|paths| paths.into_iter().next());
+                let _ = reply_tx.send(picked);
+            }
+        });
+        let zmodem_send_picker: ZmodemSendPicker = Arc::new(move || {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = zmodem_pick_tx.send(tx);
+            rx
+        });
+
+        let pump_task = spawn_session_pump_with_options(
             Arc::clone(&engine),
             Arc::clone(&transport),
             events,
-            on_state_change,
+            SessionPumpOptions {
+                on_state_change,
+                expect_rules,
+                recorder: Arc::clone(&recorder),
+                zmodem_progress: Arc::clone(&zmodem_progress),
+                zmodem_cancel: Arc::clone(&zmodem_cancel),
+                zmodem_send_picker: Some(zmodem_send_picker),
+                zmodem_download_dir: default_downloads_dir(),
+            },
         );
         let pacing_engine = Arc::clone(&engine);
         let pacing_task = cx.spawn(async move |this, cx| {
@@ -603,7 +865,11 @@ impl TerminalView {
             highlight_enabled: true,
             is_selecting: false,
             scroll_pixel_remainder: 0.0,
+            recorder,
+            zmodem_progress,
+            zmodem_cancel,
             pump_task,
+            _zmodem_picker_task: zmodem_picker_task,
             _pacing_task: pacing_task,
         }
     }
@@ -636,6 +902,47 @@ impl TerminalView {
     /// Return the latest `OSC 7` working directory decoded for this terminal, if any.
     pub fn working_dir(&self) -> Option<String> {
         self.engine.working_dir()
+    }
+
+    pub fn session_label(&self) -> Option<&str> {
+        self.session_label.as_deref()
+    }
+
+    pub fn set_recorder(&self, next: Option<Arc<SessionRecorder>>) -> Option<Arc<SessionRecorder>> {
+        let mut slot = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *slot, next)
+    }
+
+    pub fn recording_status(&self) -> RecordingStatus {
+        match self
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            Some(rec) => rec.status(),
+            None => RecordingStatus::Idle,
+        }
+    }
+
+    pub fn recording_format(&self) -> Option<RecordingFormat> {
+        self.recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|rec| rec.is_active())
+            .map(|rec| rec.metadata().format)
+    }
+
+    pub fn zmodem_progress(&self) -> Option<ZmodemProgress> {
+        self.zmodem_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn cancel_zmodem(&self) {
+        self.zmodem_cancel.store(true, Ordering::Release);
     }
 
     /// Toggle viewport Regex keyword highlighting and return the new enabled state.
@@ -680,7 +987,18 @@ impl TerminalView {
 
     /// Abort the output pump and asynchronously close the underlying transport immediately.
     pub fn close_transport(&self) {
+        self.zmodem_cancel.store(true, Ordering::Release);
         self.pump_task.abort();
+        if let Some(rec) = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            tokio_handle().spawn_blocking(move || {
+                let _ = rec.finish();
+            });
+        }
         let transport = Arc::clone(&self.transport);
         tokio_handle().spawn(async move {
             let _ = transport.close().await;
@@ -1007,7 +1325,18 @@ impl TerminalView {
 
 impl Drop for TerminalView {
     fn drop(&mut self) {
+        self.zmodem_cancel.store(true, Ordering::Release);
         self.pump_task.abort();
+        if let Some(rec) = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            tokio_handle().spawn_blocking(move || {
+                let _ = rec.finish();
+            });
+        }
         let transport = Arc::clone(&self.transport);
         tokio_handle().spawn(async move {
             let _ = transport.close().await;
@@ -1158,6 +1487,7 @@ impl Render for TerminalView {
         let cell_metrics = Rc::clone(&self.cell_metrics);
         let last_cursor = Rc::clone(&self.last_cursor);
         let last_size = Rc::clone(&self.last_size);
+        let resize_recorder = Arc::clone(&self.recorder);
         let ghost_text = if ime_composing {
             None
         } else {
@@ -1406,6 +1736,16 @@ impl Render for TerminalView {
                         if new_size != last_size.get() {
                             last_size.set(new_size);
                             engine.resize(new_size);
+                            if let Some(rec) = resize_recorder
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .cloned()
+                            {
+                                tokio_handle().spawn_blocking(move || {
+                                    let _ = rec.record_resize(new_size.cols, new_size.rows);
+                                });
+                            }
                             let transport = Arc::clone(&transport);
                             tokio_handle().spawn(async move {
                                 let _ = transport.resize(new_size).await;
@@ -1858,5 +2198,155 @@ mod tests {
             ),
             (11, 37, CellSide::Right)
         );
+    }
+
+    #[tokio::test]
+    async fn session_pump_drives_expect_recorder_and_zmodem_receive_end_to_end() {
+        use core_types::{ExpectRule, SessionEvent, TerminalSize};
+        use protocol::{ZRQINIT, ZmodemHeader, send_zmodem};
+        use std::sync::atomic::AtomicBool;
+        use term_engine::TerminalConfig;
+
+        struct MockPumpTransport {
+            tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        }
+
+        #[core_types::async_trait]
+        impl SessionTransport for MockPumpTransport {
+            async fn send_input(&self, data: Bytes) -> core_types::TransportResult<()> {
+                let _ = self.tx.send(data.to_vec()).await;
+                Ok(())
+            }
+            async fn resize(&self, _size: TerminalSize) -> core_types::TransportResult<()> {
+                Ok(())
+            }
+            async fn open_sftp(
+                &self,
+            ) -> core_types::TransportResult<Option<Box<dyn core_types::SftpClient>>> {
+                Ok(None)
+            }
+            async fn exec_oneshot(&self, _cmd: &str) -> core_types::TransportResult<String> {
+                Err(core_types::TransportError::Unsupported("mock"))
+            }
+            async fn close(&self) -> core_types::TransportResult<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rec_path = dir.path().join("pump.log");
+        let rec = Arc::new(
+            SessionRecorder::start(&rec_path, RecordingFormat::PlainText, 80, 24, None)
+                .expect("start recorder"),
+        );
+        let dl_dir = dir.path().join("downloads");
+        let src_path = dir.path().join("hello.txt");
+        tokio::fs::write(&src_path, b"zmodem-pump-ok")
+            .await
+            .expect("write src");
+
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let transport: Arc<dyn SessionTransport> = Arc::new(MockPumpTransport { tx: in_tx });
+        let (evt_tx, evt_rx) = tokio::sync::mpsc::channel::<SessionEvent>(64);
+        let events = protocol::local_pty::SessionEventReceiver::new(evt_rx);
+        let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
+
+        let recorder_slot = Arc::new(Mutex::new(Some(Arc::clone(&rec))));
+        let progress_slot = Arc::new(Mutex::new(None));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        let pump = spawn_session_pump_with_options(
+            Arc::clone(&engine),
+            Arc::clone(&transport),
+            events,
+            SessionPumpOptions {
+                on_state_change: None,
+                expect_rules: vec![ExpectRule::new("Password:", "my-expect-pw")],
+                recorder: Arc::clone(&recorder_slot),
+                zmodem_progress: Arc::clone(&progress_slot),
+                zmodem_cancel: cancel_flag,
+                zmodem_send_picker: None,
+                zmodem_download_dir: dl_dir.clone(),
+            },
+        );
+
+        // 1) Normal output triggers ExpectEngine + Recording
+        evt_tx
+            .send(SessionEvent::Output(Bytes::from_static(b"Password: ")))
+            .await
+            .expect("send prompt");
+        let reply = tokio::time::timeout(Duration::from_secs(2), in_rx.recv())
+            .await
+            .expect("expect timeout")
+            .expect("expect reply");
+        assert_eq!(reply, b"my-expect-pw\r");
+
+        // 2) Zmodem sz trigger flows through ZmodemDetector -> receive_zmodem -> resumes terminal
+        let (z_local_tx, z_local_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let z_fwd = tokio::spawn(async move {
+            while let Some(bytes) = in_rx.recv().await {
+                if z_local_tx.send(Bytes::from(bytes)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        struct BridgeIo {
+            rx: tokio::sync::mpsc::Receiver<Bytes>,
+            tx: tokio::sync::mpsc::Sender<SessionEvent>,
+        }
+        #[core_types::async_trait]
+        impl protocol::ZmodemChannel for BridgeIo {
+            async fn recv_chunk(&mut self) -> core_types::TransportResult<Option<Bytes>> {
+                Ok(self.rx.recv().await)
+            }
+            async fn send_bytes(&mut self, data: Bytes) -> core_types::TransportResult<()> {
+                self.tx
+                    .send(SessionEvent::Output(data))
+                    .await
+                    .map_err(|_| core_types::TransportError::Closed)
+            }
+        }
+        let mut remote_io = BridgeIo {
+            rx: z_local_rx,
+            tx: evt_tx.clone(),
+        };
+        let zrq = ZmodemHeader::from_position(ZRQINIT, 0, false).encode_hex();
+        evt_tx
+            .send(SessionEvent::Output(Bytes::from(zrq)))
+            .await
+            .expect("send zrqinit");
+        let send_res = send_zmodem(
+            &mut remote_io,
+            &[],
+            &src_path,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert!(send_res.is_ok(), "send_zmodem over pump: {send_res:?}");
+
+        // Verify downloaded file & post-Zmodem resumption
+        assert_eq!(
+            tokio::fs::read(dl_dir.join("hello.txt"))
+                .await
+                .expect("read downloaded"),
+            b"zmodem-pump-ok"
+        );
+        evt_tx
+            .send(SessionEvent::Output(Bytes::from_static(b"RESUMED\r\n")))
+            .await
+            .expect("send resumed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(remote_io);
+        drop(evt_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("pump should exit cleanly after event senders drop");
+        z_fwd.abort();
+
+        rec.finish().expect("finish recorder");
+        let log = std::fs::read_to_string(&rec_path).expect("read log");
+        assert!(log.contains("Password: "));
+        assert!(log.contains("RESUMED"));
     }
 }

@@ -30,7 +30,7 @@ pub struct SessionEventReceiver {
 
 impl SessionEventReceiver {
     /// Wrap a bounded session event receiver channel.
-    pub(crate) fn new(rx: mpsc::Receiver<SessionEvent>) -> Self {
+    pub fn new(rx: mpsc::Receiver<SessionEvent>) -> Self {
         Self { rx }
     }
 

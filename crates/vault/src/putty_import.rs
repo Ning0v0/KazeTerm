@@ -403,6 +403,7 @@ fn finalize_putty_session(
         keepalive_interval_secs,
         serial: None,
         telnet: None,
+        expect_rules: Vec::new(),
     });
 }
 

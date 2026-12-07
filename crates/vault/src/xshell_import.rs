@@ -200,6 +200,7 @@ pub fn parse_xshell_xsh(
         keepalive_interval_secs,
         serial: None,
         telnet: None,
+        expect_rules: Vec::new(),
     };
 
     Ok(XshellParseResult {

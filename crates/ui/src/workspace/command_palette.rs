@@ -145,12 +145,43 @@ impl ImportSource {
     }
 }
 
+/// Session transcript recording actions surfaced in the Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingAction {
+    StartAsciinema,
+    StartPlainText,
+    Stop,
+}
+
+impl RecordingAction {
+    pub const ALL: [Self; 3] = [Self::StartAsciinema, Self::StartPlainText, Self::Stop];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::StartAsciinema => "Start Recording (Asciinema .cast)",
+            Self::StartPlainText => "Start Recording (Plain Text)",
+            Self::Stop => "Stop Recording",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::StartAsciinema => {
+                "Record active session output and resizes in asciinema v2 format"
+            }
+            Self::StartPlainText => "Record ANSI-stripped plain text log for active session",
+            Self::Stop => "Flush and finish active session recording",
+        }
+    }
+}
+
 /// Action discriminant for entries surfaced inside [`CommandPaletteOverlay`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteEntryKind {
     Command(CommandId),
     Theme(ThemeId),
     Import(ImportSource),
+    Recording(RecordingAction),
     OpenTab {
         session_id: SessionId,
         title: String,
@@ -219,6 +250,19 @@ pub fn build_command_and_theme_entries(config: &KeybindingConfig) -> Vec<Palette
             subtitle: Some(subtitle.clone()),
             shortcut: None,
             search_haystack: format!("Import {title} {subtitle}"),
+        });
+    }
+
+    for rec_action in RecordingAction::ALL {
+        let title = rec_action.title().to_owned();
+        let subtitle = rec_action.subtitle().to_owned();
+        entries.push(PaletteEntry {
+            kind: PaletteEntryKind::Recording(rec_action),
+            category: "Recording".to_owned(),
+            title: title.clone(),
+            subtitle: Some(subtitle.clone()),
+            shortcut: None,
+            search_haystack: format!("Recording REC cast log {title} {subtitle}"),
         });
     }
 
@@ -1182,6 +1226,7 @@ mod tests {
             keepalive_interval_secs: Some(15),
             serial: None,
             telnet: None,
+            expect_rules: Vec::new(),
         };
         entries.extend(build_session_entries(&[prod_session]));
 

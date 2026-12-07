@@ -21,14 +21,15 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use core_types::{
-    Bytes, COMMON_SERIAL_BAUD_RATES, ProtocolKind, SerialDataBits, SerialFlowControl, SerialParity,
-    SerialStopBits, SessionId, SessionTransport, TabColor, TerminalSize,
+    Bytes, COMMON_SERIAL_BAUD_RATES, ExpectRule, ProtocolKind, RecordingFormat, SerialDataBits,
+    SerialFlowControl, SerialParity, SerialStopBits, SessionId, SessionTransport, TabColor,
+    TerminalSize, ZmodemProgress,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, Global, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
-    Task, Window,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     component::{
         ActiveTheme as _, Disableable as _, Placement, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -40,19 +41,20 @@ use gpui_kit::{
     div, px,
 };
 use protocol::{SerialTransport, SessionEventReceiver, SshTransport, TelnetTransport};
-use term_engine::HighlightEngine;
+use term_engine::{HighlightEngine, SessionRecorder, default_recording_path};
 use vault::VaultStore;
 
 pub use self::command_palette::{
     CommandPaletteOverlay, ImportSource, PaletteEntry, PaletteEntryKind, PaletteMode,
-    fuzzy_match_score, rank_palette_entries,
+    RecordingAction, fuzzy_match_score, rank_palette_entries,
 };
 use self::command_palette::{
     build_command_and_theme_entries, build_open_tab_entries, build_session_entries,
 };
 use self::intelligence_state::{WorkspaceIntelligence, WorkspaceIntelligenceHandle};
 use self::layout::{
-    DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_dock_area_state,
+    DOCK_AREA_ID, WORKSPACE_LAYOUT_VERSION, WorkspaceLayoutStore, default_config_dir,
+    default_dock_area_state,
 };
 use self::panels::{
     TAB_COLOR_BLUE, TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels,
@@ -61,7 +63,7 @@ use self::panels::{
 use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::sender_panel::{BroadcastTargetInfo, SendTarget, resolve_broadcast_targets};
 use self::session_launcher::{
-    default_vault_path, resolve_serial_launch_plan, resolve_ssh_launch_plan,
+    default_vault_path, resolve_expect_rules, resolve_serial_launch_plan, resolve_ssh_launch_plan,
     resolve_telnet_launch_plan,
 };
 use self::session_manager::{
@@ -87,6 +89,14 @@ const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 type TransportConnectHandle =
     tokio::task::JoinHandle<Result<(Arc<dyn SessionTransport>, SessionEventReceiver), String>>;
+type StatusBarSignature = (
+    Option<SessionId>,
+    u64,
+    Option<String>,
+    usize,
+    Option<RecordingFormat>,
+    Option<(String, u64)>,
+);
 
 /// GPUI global providing shared read/write access to the terminal [`HighlightEngine`].
 pub(crate) struct WorkspaceHighlightHandle {
@@ -219,7 +229,7 @@ impl WorkspaceView {
         });
 
         let status_poll_task = cx.spawn(async move |this, cx| {
-            let mut last_sig: Option<(Option<SessionId>, u64, Option<String>, usize)> = None;
+            let mut last_sig: Option<StatusBarSignature> = None;
             loop {
                 cx.background_executor().timer(STATUS_POLL_INTERVAL).await;
                 let keep_going = cx.update(|cx| {
@@ -303,11 +313,14 @@ impl WorkspaceView {
 
         match profile.protocol {
             ProtocolKind::LocalPty => {
+                let expect_rules =
+                    resolve_expect_rules(store, &profile).map_err(|err| err.to_string())?;
                 let panel = cx.new(|cx| {
-                    TerminalPanel::spawn_local_for_session(
+                    TerminalPanel::spawn_local_for_session_with_expect(
                         profile.id,
                         Some(profile.name),
                         profile.tab_color,
+                        expect_rules,
                         cx,
                     )
                 });
@@ -381,7 +394,14 @@ impl WorkspaceView {
                     Ok::<_, String>((Arc::new(transport) as Arc<dyn SessionTransport>, events))
                 });
 
-                self.attach_async_transport(panel_weak, join_handle, "SSH", window, cx);
+                self.attach_async_transport(
+                    panel_weak,
+                    join_handle,
+                    plan.expect_rules,
+                    "SSH",
+                    window,
+                    cx,
+                );
                 Ok(())
             }
             ProtocolKind::Serial => {
@@ -420,7 +440,14 @@ impl WorkspaceView {
                     Ok::<_, String>((Arc::new(transport) as Arc<dyn SessionTransport>, events))
                 });
 
-                self.attach_async_transport(panel_weak, join_handle, "Serial", window, cx);
+                self.attach_async_transport(
+                    panel_weak,
+                    join_handle,
+                    plan.expect_rules,
+                    "Serial",
+                    window,
+                    cx,
+                );
                 Ok(())
             }
             ProtocolKind::Telnet => {
@@ -460,7 +487,14 @@ impl WorkspaceView {
                     Ok::<_, String>((Arc::new(transport) as Arc<dyn SessionTransport>, events))
                 });
 
-                self.attach_async_transport(panel_weak, join_handle, "Telnet", window, cx);
+                self.attach_async_transport(
+                    panel_weak,
+                    join_handle,
+                    plan.expect_rules,
+                    "Telnet",
+                    window,
+                    cx,
+                );
                 Ok(())
             }
         }
@@ -470,6 +504,7 @@ impl WorkspaceView {
         &self,
         panel_weak: gpui_kit::WeakEntity<TerminalPanel>,
         join_handle: TransportConnectHandle,
+        expect_rules: Vec<ExpectRule>,
         protocol_label: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -483,7 +518,13 @@ impl WorkspaceView {
                             close_transport = Some(transport);
                         } else {
                             panel.update(cx, |panel, cx| {
-                                panel.attach_connected_session(transport, events, window, cx);
+                                panel.attach_connected_session_with_expect(
+                                    transport,
+                                    events,
+                                    expect_rules,
+                                    window,
+                                    cx,
+                                );
                             });
                         }
                     } else {
@@ -672,20 +713,104 @@ impl WorkspaceView {
             .and_then(|panel| panel.read(cx).tab_color())
     }
 
-    fn status_bar_signature(&self, cx: &App) -> (Option<SessionId>, u64, Option<String>, usize) {
+    fn status_bar_signature(&self, cx: &App) -> StatusBarSignature {
         let active = self.active_terminal_entity(cx);
-        let (sid, metrics_gen, cwd) = match active {
+        let (sid, metrics_gen, cwd, rec_fmt, zm) = match active {
             Some(panel) => {
                 let p = panel.read(cx);
+                let zm_key = p
+                    .zmodem_progress(cx)
+                    .map(|z| (z.file_name, z.bytes_transferred));
                 (
                     Some(p.session_id()),
                     p.remote_metrics_generation(),
                     p.working_dir(cx),
+                    p.recording_format(cx),
+                    zm_key,
                 )
             }
-            None => (None, 0, None),
+            None => (None, 0, None, None, None),
         };
-        (sid, metrics_gen, cwd, self.transfer_manager.active_count())
+        (
+            sid,
+            metrics_gen,
+            cwd,
+            self.transfer_manager.active_count(),
+            rec_fmt,
+            zm,
+        )
+    }
+
+    /// Start recording the active terminal session off the GPUI main thread.
+    pub fn start_active_recording(&mut self, format: RecordingFormat, cx: &mut Context<Self>) {
+        let Some(panel) = self.active_terminal_entity(cx) else {
+            return;
+        };
+        let (title, cols, rows) = {
+            let p = panel.read(cx);
+            let (cols, rows) = p.grid_size(cx).unwrap_or((80, 24));
+            (p.title_text().to_string(), cols as u16, rows as u16)
+        };
+        let path = default_recording_path(&default_config_dir().join("recordings"), &title, format);
+        let panel_weak = panel.downgrade();
+
+        cx.spawn(async move |this, cx| {
+            let title_clone = title.clone();
+            let res = tokio_handle()
+                .spawn_blocking(move || {
+                    SessionRecorder::start(path, format, cols, rows, Some(title_clone))
+                })
+                .await;
+            if let Ok(Ok(recorder)) = res {
+                let rec = Arc::new(recorder);
+                let mut replaced = None;
+                cx.update(|cx| {
+                    if let Some(panel) = panel_weak.upgrade() {
+                        replaced = panel.read(cx).set_recorder(Some(rec), cx);
+                    }
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                });
+                if let Some(old_rec) = replaced {
+                    tokio_handle().spawn_blocking(move || {
+                        let _ = old_rec.finish();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Stop recording the active terminal session and flush buffered data off the main thread.
+    pub fn stop_active_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.active_terminal_entity(cx) else {
+            return;
+        };
+        if let Some(rec) = panel.read(cx).set_recorder(None, cx) {
+            tokio_handle().spawn_blocking(move || {
+                let _ = rec.finish();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Toggle recording on the active terminal tab (starts `AsciinemaV2` when idle).
+    pub fn toggle_active_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.active_terminal_entity(cx) else {
+            return;
+        };
+        if panel.read(cx).recording_format(cx).is_some() {
+            self.stop_active_recording(cx);
+        } else {
+            self.start_active_recording(RecordingFormat::AsciinemaV2, cx);
+        }
+    }
+
+    /// Cancel any active Zmodem transfer on the active terminal tab (`CAN×5`).
+    pub fn cancel_active_zmodem(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.active_terminal_entity(cx) {
+            panel.read(cx).cancel_zmodem(cx);
+            cx.notify();
+        }
     }
 
     /// Return `(title, osc7_working_dir)` for the active center terminal tab, if present.
@@ -1111,6 +1236,20 @@ impl WorkspaceView {
                 self.close_command_palette(window, cx);
                 self.trigger_import(source, window, cx);
             }
+            PaletteEntryKind::Recording(action) => {
+                self.close_command_palette(window, cx);
+                match action {
+                    RecordingAction::StartAsciinema => {
+                        self.start_active_recording(RecordingFormat::AsciinemaV2, cx);
+                    }
+                    RecordingAction::StartPlainText => {
+                        self.start_active_recording(RecordingFormat::PlainText, cx);
+                    }
+                    RecordingAction::Stop => {
+                        self.stop_active_recording(cx);
+                    }
+                }
+            }
             PaletteEntryKind::OpenTab { session_id, .. } => {
                 self.close_command_palette(window, cx);
                 self.activate_terminal_tab(session_id, window, cx);
@@ -1333,7 +1472,16 @@ fn render_session_editor_modal(
                             }
                         }),
                 ),
-        )
+        );
+
+    let mut body = div()
+        .id("session-editor-body")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
         .child(editor_field(
             "DISPLAY NAME",
             Input::new(&view.name).xsmall(),
@@ -1355,7 +1503,7 @@ fn render_session_editor_modal(
 
     match view.protocol {
         ProtocolKind::Ssh => {
-            card = card
+            body = body
                 .child(
                     div()
                         .flex()
@@ -1398,21 +1546,21 @@ fn render_session_editor_modal(
                 );
 
             if view.is_public_key() {
-                card = card.child(editor_field(
+                body = body.child(editor_field(
                     "IDENTITY FILE",
                     Input::new(&view.identity_file).xsmall(),
                     muted,
                 ));
             }
             if view.auth_kind != AuthKind::Agent {
-                card = card.child(editor_field(
+                body = body.child(editor_field(
                     "PASSWORD / PASSPHRASE",
                     Input::new(&view.secret).xsmall(),
                     muted,
                 ));
             }
 
-            card = card.child(
+            body = body.child(
                 div()
                     .flex()
                     .flex_row()
@@ -1459,7 +1607,7 @@ fn render_session_editor_modal(
             );
         }
         ProtocolKind::LocalPty => {
-            card = card.child(editor_field(
+            body = body.child(editor_field(
                 "SHELL / COMMAND",
                 Input::new(&view.host).xsmall(),
                 muted,
@@ -1551,7 +1699,7 @@ fn render_session_editor_modal(
                     }));
             }
 
-            card = card
+            body = body
                 .child(editor_field(
                     "SERIAL PORT",
                     div()
@@ -1704,7 +1852,7 @@ fn render_session_editor_modal(
                 );
 
             if let Some(err) = &view.serial_ports_error {
-                card = card.child(
+                body = body.child(
                     div()
                         .text_xs()
                         .text_color(theme.warning_foreground)
@@ -1713,7 +1861,7 @@ fn render_session_editor_modal(
             }
         }
         ProtocolKind::Telnet => {
-            card = card
+            body = body
                 .child(
                     div()
                         .flex()
@@ -1738,7 +1886,226 @@ fn render_session_editor_modal(
         }
     }
 
-    card = card
+    let expect_toggle_panel = panel.clone();
+    let expect_arrow = if view.expect_expanded { "v" } else { ">" };
+    let mut expect_box =
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(RADIUS_INPUT))
+            .border_1()
+            .border_color(border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .id("session-editor-expect-toggle")
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .on_click(move |_ev, _w, cx| {
+                        expect_toggle_panel.update(cx, |panel, cx| {
+                            panel.toggle_session_editor_expect_expanded(cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().text_xs().text_color(muted).child(expect_arrow))
+                            .child(div().text_xs().text_color(muted).child(format!(
+                                "EXPECT / AUTO-LOGIN ({})",
+                                view.expect_rules.len()
+                            ))),
+                    )
+                    .child(div().text_xs().text_color(theme.primary).child(
+                        if view.expect_expanded {
+                            "Hide"
+                        } else {
+                            "Configure"
+                        },
+                    )),
+            );
+
+    if view.expect_expanded {
+        for (idx, rule) in view.expect_rules.iter().enumerate() {
+            let toggle_panel = panel.clone();
+            let remove_panel = panel.clone();
+            let rule_id = rule.id;
+            let mode_badge = if rule.is_regex { "REGEX" } else { "LIT" };
+            let once_badge = if rule.once { "ONCE" } else { "LOOP" };
+            let secret_badge = if rule.has_stored_response || !rule.response.is_empty() {
+                "••••••••"
+            } else {
+                "(empty)"
+            };
+            expect_box = expect_box.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(RADIUS_INPUT))
+                    .border_1()
+                    .border_color(border)
+                    .bg(elevated)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(rule.pattern.clone()),
+                            )
+                            .child(div().text_size(px(10.0)).text_color(muted).child(format!(
+                                "{mode_badge} · {once_badge} · {}ms · {secret_badge}",
+                                rule.delay_ms
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child({
+                                let btn = Button::new(("expect-rule-en", idx)).xsmall();
+                                let btn = if rule.enabled {
+                                    btn.secondary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.label(if rule.enabled { "On" } else { "Off" }).on_click(
+                                    move |_ev, _w, cx| {
+                                        toggle_panel.update(cx, |panel, cx| {
+                                            panel.toggle_session_editor_expect_rule_enabled(
+                                                rule_id, cx,
+                                            );
+                                        });
+                                    },
+                                )
+                            })
+                            .child(
+                                Button::new(("expect-rule-del", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::X)
+                                    .on_click(move |_ev, _w, cx| {
+                                        remove_panel.update(cx, |panel, cx| {
+                                            panel.remove_session_editor_expect_rule(rule_id, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            );
+        }
+
+        let regex_panel = panel.clone();
+        let newline_panel = panel.clone();
+        let once_panel = panel.clone();
+        let add_panel = panel.clone();
+
+        expect_box = expect_box
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(div().flex_1().min_w_0().child(editor_field(
+                        "PATTERN",
+                        Input::new(&view.expect_pattern).xsmall(),
+                        muted,
+                    )))
+                    .child(div().flex_1().min_w_0().child(editor_field(
+                        "RESPONSE (ENCRYPTED)",
+                        Input::new(&view.expect_response).xsmall().mask_toggle(),
+                        muted,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(div().w(px(76.0)).child(editor_field(
+                        "DELAY (MS)",
+                        Input::new(&view.expect_delay_ms).xsmall(),
+                        muted,
+                    )))
+                    .child({
+                        let next = !view.expect_is_regex;
+                        let b = Button::new("expect-flag-regex").xsmall();
+                        let b = if view.expect_is_regex {
+                            b.secondary()
+                        } else {
+                            b.ghost()
+                        };
+                        b.label("Regex").on_click(move |_ev, _w, cx| {
+                            regex_panel.update(cx, |panel, cx| {
+                                panel.set_session_editor_expect_is_regex(next, cx);
+                            });
+                        })
+                    })
+                    .child({
+                        let next = !view.expect_send_newline;
+                        let b = Button::new("expect-flag-cr").xsmall();
+                        let b = if view.expect_send_newline {
+                            b.secondary()
+                        } else {
+                            b.ghost()
+                        };
+                        b.label("Send CR").on_click(move |_ev, _w, cx| {
+                            newline_panel.update(cx, |panel, cx| {
+                                panel.set_session_editor_expect_send_newline(next, cx);
+                            });
+                        })
+                    })
+                    .child({
+                        let next = !view.expect_once;
+                        let b = Button::new("expect-flag-once").xsmall();
+                        let b = if view.expect_once {
+                            b.secondary()
+                        } else {
+                            b.ghost()
+                        };
+                        b.label("Once").on_click(move |_ev, _w, cx| {
+                            once_panel.update(cx, |panel, cx| {
+                                panel.set_session_editor_expect_once(next, cx);
+                            });
+                        })
+                    })
+                    .child(
+                        Button::new("expect-rule-add")
+                            .xsmall()
+                            .primary()
+                            .label("+ Add Rule")
+                            .on_click(move |_ev, window, cx| {
+                                add_panel.update(cx, |panel, cx| {
+                                    panel.add_session_editor_expect_rule(window, cx);
+                                });
+                            }),
+                    ),
+            );
+    }
+
+    body = body
+        .child(expect_box)
         .child(editor_field("TAGS", Input::new(&view.tags).xsmall(), muted))
         .child(
             div()
@@ -1748,6 +2115,8 @@ fn render_session_editor_modal(
                 .child(div().text_xs().text_color(muted).child("TAB COLOR"))
                 .child(color_row),
         );
+
+    card = card.child(body);
 
     if let Some(err) = &view.error {
         card = card.child(
@@ -1841,6 +2210,10 @@ impl Render for WorkspaceView {
         let remote_metrics = active_terminal
             .and_then(|panel| panel.read(cx).remote_metrics_snapshot())
             .map(|(latest, history)| RemoteMetricsSummary::from_snapshot(latest, history));
+        let recording_format =
+            active_terminal.and_then(|panel| panel.read(cx).recording_format(cx));
+        let zmodem_progress: Option<ZmodemProgress> =
+            active_terminal.and_then(|panel| panel.read(cx).zmodem_progress(cx));
 
         let active_tab_color = self.active_tab_color(cx);
         let area = self.dock_area.read(cx);
@@ -1868,6 +2241,8 @@ impl Render for WorkspaceView {
             bottom_open,
             autocomplete_enabled: self.intelligence.autocomplete_enabled(),
             keyword_highlighting_enabled: self.keyword_highlighting_enabled(),
+            recording_format,
+            zmodem_progress,
             remote_metrics,
         };
 

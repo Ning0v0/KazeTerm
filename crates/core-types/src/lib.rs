@@ -10,12 +10,13 @@ pub mod transport;
 
 pub use error::{CoreError, CoreResult, TransportError, TransportResult, VaultError, VaultResult};
 pub use event::{PromptMarkKind, RemoteMetrics, SessionEvent};
-pub use secret::SecretString;
+pub use secret::{ExpectResponse, SecretString};
 pub use session::{
     AuthMethod, COMMON_SERIAL_BAUD_RATES, ConnectionState, DEFAULT_SERIAL_BAUD_RATE,
-    DEFAULT_TELNET_PORT, DEFAULT_TELNET_TERM_TYPE, PortForwardRule, ProtocolKind, SerialConfig,
-    SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits, SessionId, SessionProfile,
-    TabColor, TelnetConfig, TerminalSize, new_session_id,
+    DEFAULT_TELNET_PORT, DEFAULT_TELNET_TERM_TYPE, ExpectRule, PortForwardRule, ProtocolKind,
+    RecordingFormat, RecordingMetadata, RecordingStatus, SerialConfig, SerialDataBits,
+    SerialFlowControl, SerialParity, SerialStopBits, SessionId, SessionProfile, TabColor,
+    TelnetConfig, TerminalSize, ZmodemDirection, ZmodemProgress, ZmodemState, new_session_id,
 };
 pub use transport::{
     FilePermissions, SessionTransport, SftpClient, SftpEntry, SftpFileType, TransferDirection,

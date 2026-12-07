@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use core_types::{
-    ConnectionState, RemoteMetrics, SessionId, SessionTransport, TabColor, new_session_id,
+    ConnectionState, ExpectRule, RecordingFormat, RecordingStatus, RemoteMetrics, SessionId,
+    SessionTransport, TabColor, ZmodemProgress, new_session_id,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
@@ -20,7 +21,7 @@ use gpui_kit::{
 };
 use protocol::{LocalPtyConfig, LocalPtyTransport, RemoteMetricsMonitor, SessionEventReceiver};
 use serde::{Deserialize, Serialize};
-use term_engine::{TerminalConfig, TerminalEngine};
+use term_engine::{SessionRecorder, TerminalConfig, TerminalEngine};
 
 use crate::terminal_palette::rgb_bytes;
 use crate::terminal_view::{SessionStateHook, TerminalView};
@@ -144,6 +145,17 @@ impl TerminalPanel {
         tab_color: Option<TabColor>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::spawn_local_for_session_with_expect(session_id, title, tab_color, Vec::new(), cx)
+    }
+
+    /// Spawn a live local PTY session with optional [`ExpectRule`] automation rules.
+    pub fn spawn_local_for_session_with_expect(
+        session_id: SessionId,
+        title: Option<String>,
+        tab_color: Option<TabColor>,
+        expect_rules: Vec<ExpectRule>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let resolved_title = title
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(next_default_terminal_title);
@@ -153,8 +165,15 @@ impl TerminalPanel {
             Ok((pty, events)) => {
                 let transport = Arc::new(pty);
                 TerminalPanelContent::Live(cx.new(|cx| {
-                    TerminalView::new(engine, transport, events, cx)
-                        .with_session_label(resolved_title.clone())
+                    TerminalView::new_with_options(
+                        engine,
+                        transport,
+                        events,
+                        None,
+                        expect_rules,
+                        cx,
+                    )
+                    .with_session_label(resolved_title.clone())
                 }))
             }
             Err(err) => TerminalPanelContent::Error(SharedString::from(format!(
@@ -242,6 +261,18 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.attach_connected_session_with_expect(transport, events, Vec::new(), window, cx);
+    }
+
+    /// Attach a connected transport with [`ExpectRule`] automation rules and focus if active.
+    pub fn attach_connected_session_with_expect(
+        &mut self,
+        transport: Arc<dyn SessionTransport>,
+        events: SessionEventReceiver,
+        expect_rules: Vec<ExpectRule>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(prev) = self.metrics_monitor.take() {
             prev.stop();
         }
@@ -277,11 +308,12 @@ impl TerminalPanel {
         });
 
         let view = cx.new(|cx| {
-            TerminalView::new_with_state_hook(
+            TerminalView::new_with_options(
                 Arc::clone(&engine),
                 Arc::clone(&transport),
                 events,
                 state_hook,
+                expect_rules,
                 cx,
             )
             .with_session_label(panel_title)
@@ -376,6 +408,46 @@ impl TerminalPanel {
         match &self.content {
             TerminalPanelContent::Live(view) => view.read(cx).working_dir(),
             TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
+    }
+
+    pub fn set_recorder(
+        &self,
+        next: Option<Arc<SessionRecorder>>,
+        cx: &App,
+    ) -> Option<Arc<SessionRecorder>> {
+        match &self.content {
+            TerminalPanelContent::Live(view) => view.read(cx).set_recorder(next),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
+    }
+
+    pub fn recording_format(&self, cx: &App) -> Option<RecordingFormat> {
+        match &self.content {
+            TerminalPanelContent::Live(view) => view.read(cx).recording_format(),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
+    }
+
+    pub fn recording_status(&self, cx: &App) -> RecordingStatus {
+        match &self.content {
+            TerminalPanelContent::Live(view) => view.read(cx).recording_status(),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => {
+                RecordingStatus::Idle
+            }
+        }
+    }
+
+    pub fn zmodem_progress(&self, cx: &App) -> Option<ZmodemProgress> {
+        match &self.content {
+            TerminalPanelContent::Live(view) => view.read(cx).zmodem_progress(),
+            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+        }
+    }
+
+    pub fn cancel_zmodem(&self, cx: &App) {
+        if let TerminalPanelContent::Live(view) = &self.content {
+            view.read(cx).cancel_zmodem();
         }
     }
 

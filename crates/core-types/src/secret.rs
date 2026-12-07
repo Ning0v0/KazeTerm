@@ -41,6 +41,51 @@ impl fmt::Debug for SecretString {
     }
 }
 
+/// Zeroizing secret response payload for Expect login automation rules.
+///
+/// `Debug` prints `[REDACTED]`, and memory is wiped on drop via `ZeroizeOnDrop`.
+#[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct ExpectResponse(String);
+
+impl ExpectResponse {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Borrow the plaintext response. Never log or `Debug`-format the returned value.
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for ExpectResponse {
+    fn from(v: String) -> Self {
+        Self(v)
+    }
+}
+
+impl From<&str> for ExpectResponse {
+    fn from(v: &str) -> Self {
+        Self(v.to_owned())
+    }
+}
+
+impl From<SecretString> for ExpectResponse {
+    fn from(v: SecretString) -> Self {
+        Self(v.expose_secret().to_owned())
+    }
+}
+
+impl fmt::Debug for ExpectResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +122,12 @@ mod tests {
         let mut z = SecretString::from("abc");
         z.zeroize();
         assert!(z.is_empty());
+
+        let mut resp = ExpectResponse::new("otp-999111");
+        assert_eq!(format!("{resp:?}"), "[REDACTED]");
+        assert!(!format!("{resp:#?}").contains("otp-999111"));
+        assert_eq!(resp.expose_secret(), "otp-999111");
+        resp.zeroize();
+        assert!(resp.is_empty());
     }
 }

@@ -5,6 +5,12 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::secret::ExpectResponse;
+
+const fn default_true() -> bool {
+    true
+}
+
 pub type SessionId = Uuid;
 
 /// Generate a fresh random session id (UUID v4).
@@ -391,6 +397,161 @@ pub enum PortForwardRule {
     },
 }
 
+/// Automated Expect-style login / prompt rule attached to a [`SessionProfile`].
+///
+/// Plaintext `response` bytes live only in memory and are skipped during `serde` serialization;
+/// persistent responses are stored encrypted in `VaultStore` keyed by `self.id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectRule {
+    #[serde(default = "new_session_id")]
+    pub id: SessionId,
+    pub pattern: String,
+    #[serde(default)]
+    pub is_regex: bool,
+    #[serde(skip)]
+    pub response: ExpectResponse,
+    #[serde(default)]
+    pub has_stored_response: bool,
+    #[serde(default = "default_true")]
+    pub send_newline: bool,
+    #[serde(default = "default_true")]
+    pub once: bool,
+    #[serde(default)]
+    pub delay_ms: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl ExpectRule {
+    pub fn new(pattern: impl Into<String>, response: impl Into<ExpectResponse>) -> Self {
+        let response = response.into();
+        let has_stored_response = !response.is_empty();
+        Self {
+            id: new_session_id(),
+            pattern: pattern.into(),
+            is_regex: false,
+            response,
+            has_stored_response,
+            send_newline: true,
+            once: true,
+            delay_ms: 0,
+            enabled: true,
+        }
+    }
+
+    pub fn with_regex(mut self, is_regex: bool) -> Self {
+        self.is_regex = is_regex;
+        self
+    }
+
+    pub fn with_send_newline(mut self, send_newline: bool) -> Self {
+        self.send_newline = send_newline;
+        self
+    }
+
+    pub fn with_once(mut self, once: bool) -> Self {
+        self.once = once;
+        self
+    }
+
+    pub fn with_delay_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// Supported session transcript recording formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingFormat {
+    PlainText,
+    AsciinemaV2,
+}
+
+impl RecordingFormat {
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            Self::PlainText => "log",
+            Self::AsciinemaV2 => "cast",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PlainText => "Plain Text",
+            Self::AsciinemaV2 => "Asciinema v2",
+        }
+    }
+}
+
+/// Metadata describing an active or completed terminal session recording.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingMetadata {
+    pub format: RecordingFormat,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    pub started_at_unix_secs: u64,
+}
+
+/// Live recording status surfaced by session views and status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingStatus {
+    Idle,
+    Active {
+        format: RecordingFormat,
+        path: PathBuf,
+        bytes_written: u64,
+        events_written: u64,
+    },
+    Failed(String),
+}
+
+/// Direction of a Zmodem (`rz`/`sz`) file transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZmodemDirection {
+    Receive,
+    Send,
+}
+
+/// Lifecycle state of an active Zmodem transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ZmodemState {
+    Detecting,
+    Negotiating,
+    Transferring,
+    Completed,
+    Cancelled,
+    Failed { message: String },
+}
+
+/// Progress snapshot emitted during Zmodem `rz`/`sz` transfers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZmodemProgress {
+    pub direction: ZmodemDirection,
+    pub file_name: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: Option<u64>,
+    pub state: ZmodemState,
+}
+
+impl ZmodemProgress {
+    /// Progress fraction in `0.0..=1.0`, or `None` if total size is unknown/zero.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total_bytes.filter(|&t| t > 0)?;
+        Some((self.bytes_transferred as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+}
+
 /// Saved session configuration stored in the session tree (contains no plaintext secrets).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionProfile {
@@ -428,6 +589,9 @@ pub struct SessionProfile {
     /// Optional Telnet transport settings (used when `protocol == ProtocolKind::Telnet`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telnet: Option<TelnetConfig>,
+    /// Automated Expect-style login / prompt rules (responses stored encrypted in vault).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expect_rules: Vec<ExpectRule>,
 }
 
 impl SessionProfile {
@@ -454,6 +618,7 @@ impl SessionProfile {
             keepalive_interval_secs: None,
             serial,
             telnet,
+            expect_rules: Vec::new(),
         }
     }
 
@@ -533,6 +698,7 @@ mod tests {
             keepalive_interval_secs: Some(30),
             serial: None,
             telnet: None,
+            expect_rules: Vec::new(),
         };
 
         let json = serde_json::to_string(&profile).expect("serialize profile");
@@ -565,6 +731,68 @@ mod tests {
         assert_eq!(decoded.keepalive_interval_secs, None);
         assert_eq!(decoded.serial, None);
         assert_eq!(decoded.telnet, None);
+        assert!(decoded.expect_rules.is_empty());
+    }
+
+    #[test]
+    fn expect_rule_redacts_response_and_omits_plaintext_in_json() {
+        let mut profile = SessionProfile::new("auto-login", ProtocolKind::Ssh, "10.0.0.2");
+        let secret_val = "s3cr3t-login-pw";
+        profile.expect_rules.push(
+            ExpectRule::new("Password:", secret_val)
+                .with_regex(false)
+                .with_delay_ms(50)
+                .with_once(true)
+                .with_send_newline(true),
+        );
+
+        let debug_str = format!("{profile:?}");
+        assert!(!debug_str.contains(secret_val));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&profile).expect("serialize profile with expect rules");
+        assert!(!json.contains(secret_val));
+        let decoded: SessionProfile = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded.expect_rules.len(), 1);
+        assert_eq!(decoded.expect_rules[0].pattern, "Password:");
+        assert!(decoded.expect_rules[0].has_stored_response);
+        assert!(decoded.expect_rules[0].response.is_empty());
+    }
+
+    #[test]
+    fn recording_and_zmodem_progress_types_behave_cleanly() {
+        assert_eq!(RecordingFormat::PlainText.file_extension(), "log");
+        assert_eq!(RecordingFormat::AsciinemaV2.file_extension(), "cast");
+
+        let meta = RecordingMetadata {
+            format: RecordingFormat::AsciinemaV2,
+            path: PathBuf::from("/tmp/demo.cast"),
+            title: Some("prod-web".to_owned()),
+            width: 120,
+            height: 40,
+            started_at_unix_secs: 1_700_000_000,
+        };
+        let meta_json = serde_json::to_string(&meta).expect("serialize metadata");
+        let meta_dec: RecordingMetadata = serde_json::from_str(&meta_json).expect("deserialize");
+        assert_eq!(meta_dec, meta);
+
+        let prog = ZmodemProgress {
+            direction: ZmodemDirection::Receive,
+            file_name: "archive.tar.gz".to_owned(),
+            bytes_transferred: 512,
+            total_bytes: Some(1024),
+            state: ZmodemState::Transferring,
+        };
+        assert_eq!(prog.fraction(), Some(0.5));
+
+        let unknown = ZmodemProgress {
+            direction: ZmodemDirection::Send,
+            file_name: "a.bin".to_owned(),
+            bytes_transferred: 100,
+            total_bytes: None,
+            state: ZmodemState::Negotiating,
+        };
+        assert_eq!(unknown.fraction(), None);
     }
 
     #[test]

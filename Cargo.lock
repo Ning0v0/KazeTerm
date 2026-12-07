@@ -4073,12 +4073,14 @@ version = "0.1.0"
 dependencies = [
  "core-types",
  "redb",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "term-engine",
  "thiserror 2.0.21",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -7864,6 +7866,9 @@ dependencies = [
  "core-types",
  "parking_lot",
  "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

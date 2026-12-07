@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_types::{
     AuthMethod, DEFAULT_SERIAL_BAUD_RATE, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TERM_TYPE,
-    ProtocolKind, SecretString, SerialConfig, SerialDataBits, SerialFlowControl, SerialParity,
-    SerialStopBits, SessionId, SessionProfile, TabColor, TelnetConfig, VaultResult, new_session_id,
+    ExpectResponse, ExpectRule, ProtocolKind, SecretString, SerialConfig, SerialDataBits,
+    SerialFlowControl, SerialParity, SerialStopBits, SessionId, SessionProfile, TabColor,
+    TelnetConfig, VaultResult, new_session_id,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::{
@@ -28,6 +29,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, rgb,
 };
+use intelligence::ExpectEngine;
 use protocol::{SerialPortDescriptor, list_serial_ports};
 use vault::{
     FolderNode, ImportReport, SessionTree, VaultStatus, VaultStore, format_folder_path,
@@ -533,6 +535,14 @@ struct SessionEditorState {
     serial_ports_loading: bool,
     serial_ports_error: Option<String>,
     telnet_term_type: Entity<InputState>,
+    expect_expanded: bool,
+    expect_rules: Vec<ExpectRule>,
+    expect_pattern: Entity<InputState>,
+    expect_response: Entity<InputState>,
+    expect_delay_ms: Entity<InputState>,
+    expect_is_regex: bool,
+    expect_send_newline: bool,
+    expect_once: bool,
     error: Option<String>,
 }
 
@@ -564,6 +574,14 @@ pub(crate) struct SessionEditorView {
     pub serial_ports_loading: bool,
     pub serial_ports_error: Option<String>,
     pub telnet_term_type: Entity<InputState>,
+    pub expect_expanded: bool,
+    pub expect_rules: Vec<ExpectRule>,
+    pub expect_pattern: Entity<InputState>,
+    pub expect_response: Entity<InputState>,
+    pub expect_delay_ms: Entity<InputState>,
+    pub expect_is_regex: bool,
+    pub expect_send_newline: bool,
+    pub expect_once: bool,
     pub error: Option<String>,
 }
 
@@ -700,10 +718,16 @@ impl SessionManagerPanel {
             return;
         }
         self.last_lock_gen = next_gen;
-        if let Some(editor) = self.session_editor.as_ref() {
+        if let Some(editor) = self.session_editor.as_mut() {
             editor
                 .secret
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            editor
+                .expect_response
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            for rule in &mut editor.expect_rules {
+                rule.response = ExpectResponse::default();
+            }
         }
         self.close_vault_drawer(window, cx);
         self.refresh_data_async(cx);
@@ -996,10 +1020,16 @@ impl SessionManagerPanel {
         if let Ok(store) = self.vault_store() {
             store.lock();
         }
-        if let Some(editor) = self.session_editor.as_ref() {
+        if let Some(editor) = self.session_editor.as_mut() {
             editor
                 .secret
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            editor
+                .expect_response
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            for rule in &mut editor.expect_rules {
+                rule.response = ExpectResponse::default();
+            }
         }
         self.close_vault_drawer(window, cx);
         self.refresh_data_async(cx);
@@ -1133,6 +1163,19 @@ impl SessionManagerPanel {
             }
             st
         });
+        let expect_rules = existing.map(|p| p.expect_rules.clone()).unwrap_or_default();
+        let expect_pattern =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Prompt pattern (e.g. Password:)"));
+        let expect_response = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Secret / response text")
+                .masked(true)
+        });
+        let expect_delay_ms = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("0");
+            st.set_value("0", window, cx);
+            st
+        });
 
         let focus_target = name.read(cx).focus_handle(cx);
         self.folder_editor = None;
@@ -1164,6 +1207,14 @@ impl SessionManagerPanel {
             serial_ports_loading: false,
             serial_ports_error: None,
             telnet_term_type,
+            expect_expanded: false,
+            expect_rules,
+            expect_pattern,
+            expect_response,
+            expect_delay_ms,
+            expect_is_regex: false,
+            expect_send_newline: true,
+            expect_once: true,
             error: None,
         });
         if protocol == ProtocolKind::Serial {
@@ -1178,6 +1229,9 @@ impl SessionManagerPanel {
         if let Some(editor) = self.session_editor.take() {
             editor
                 .secret
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            editor
+                .expect_response
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.notify_workspace(cx);
@@ -1229,8 +1283,145 @@ impl SessionManagerPanel {
             serial_ports_loading: editor.serial_ports_loading,
             serial_ports_error: editor.serial_ports_error.clone(),
             telnet_term_type: editor.telnet_term_type.clone(),
+            expect_expanded: editor.expect_expanded,
+            expect_rules: editor.expect_rules.clone(),
+            expect_pattern: editor.expect_pattern.clone(),
+            expect_response: editor.expect_response.clone(),
+            expect_delay_ms: editor.expect_delay_ms.clone(),
+            expect_is_regex: editor.expect_is_regex,
+            expect_send_newline: editor.expect_send_newline,
+            expect_once: editor.expect_once,
             error: editor.error.clone(),
         })
+    }
+
+    pub(crate) fn toggle_session_editor_expect_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.expect_expanded = !editor.expect_expanded;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_expect_is_regex(
+        &mut self,
+        is_regex: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.expect_is_regex = is_regex;
+            editor.error = None;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_expect_send_newline(
+        &mut self,
+        send_newline: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.expect_send_newline = send_newline;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_expect_once(&mut self, once: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.expect_once = once;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn add_session_editor_expect_rule(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.session_editor.as_ref() else {
+            return;
+        };
+        let pattern = editor.expect_pattern.read(cx).value().to_string();
+        let response_raw = editor.expect_response.read(cx).value().to_string();
+        let delay_raw = editor.expect_delay_ms.read(cx).value().trim().to_owned();
+        let is_regex = editor.expect_is_regex;
+        let send_newline = editor.expect_send_newline;
+        let once = editor.expect_once;
+
+        if pattern.trim().is_empty() {
+            self.set_session_editor_error("Expect pattern cannot be empty.", cx);
+            return;
+        }
+        let delay_ms = if delay_raw.is_empty() {
+            0
+        } else {
+            match delay_raw.parse::<u64>() {
+                Ok(ms) => ms,
+                Err(_) => {
+                    self.set_session_editor_error(
+                        "Expect delay must be a non-negative number of milliseconds.",
+                        cx,
+                    );
+                    return;
+                }
+            }
+        };
+
+        let rule = ExpectRule::new(pattern, response_raw)
+            .with_regex(is_regex)
+            .with_send_newline(send_newline)
+            .with_once(once)
+            .with_delay_ms(delay_ms);
+
+        if is_regex && let Err(err) = ExpectEngine::new(vec![rule.clone()]) {
+            self.set_session_editor_error(err.to_string(), cx);
+            return;
+        }
+
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.expect_rules.push(rule);
+            editor.error = None;
+            editor
+                .expect_pattern
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            editor
+                .expect_response
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            editor
+                .expect_delay_ms
+                .update(cx, |s, cx| s.set_value("0", window, cx));
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_session_editor_expect_rule_enabled(
+        &mut self,
+        rule_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut()
+            && let Some(rule) = editor.expect_rules.iter_mut().find(|r| r.id == rule_id)
+        {
+            rule.enabled = !rule.enabled;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_session_editor_expect_rule(
+        &mut self,
+        rule_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.expect_rules.retain(|r| r.id != rule_id);
+        }
+        self.notify_workspace(cx);
+        cx.notify();
     }
 
     pub(crate) fn refresh_serial_ports(&mut self, cx: &mut Context<Self>) {
@@ -1612,6 +1803,17 @@ impl SessionManagerPanel {
             _ => Vec::new(),
         };
 
+        let mut draft_expect_rules = editor.expect_rules.clone();
+        let mut stored_expect_secrets: Vec<(SessionId, SecretString)> = Vec::new();
+        for rule in &mut draft_expect_rules {
+            if !rule.response.is_empty() {
+                let sec = SecretString::new(rule.response.expose_secret().to_owned());
+                rule.has_stored_response = true;
+                rule.response = ExpectResponse::default();
+                stored_expect_secrets.push((rule.id, sec));
+            }
+        }
+
         let profile = SessionProfile {
             id: session_id,
             name: name_val,
@@ -1639,12 +1841,25 @@ impl SessionManagerPanel {
                 .flatten(),
             serial,
             telnet,
+            expect_rules: draft_expect_rules,
         };
 
         let Ok(store) = self.vault_store().map(Arc::clone) else {
             self.set_session_editor_error("Session vault is unavailable.", cx);
             return;
         };
+
+        let removed_expect_ids: Vec<SessionId> = editor
+            .editing_id
+            .and_then(|id| store.get_session(id).ok().flatten())
+            .map(|prev| {
+                prev.expect_rules
+                    .into_iter()
+                    .filter(|old| !profile.expect_rules.iter().any(|cur| cur.id == old.id))
+                    .map(|old| old.id)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Err(err) = store.upsert_session(&profile) {
             self.set_session_editor_error(format!("Failed to save session: {err}"), cx);
@@ -1667,6 +1882,27 @@ impl SessionManagerPanel {
                 );
             }
             drop(secret);
+        }
+        if !stored_expect_secrets.is_empty() {
+            if self.vault_status == VaultStatus::Unlocked {
+                for (rule_id, sec) in stored_expect_secrets {
+                    if let Err(err) = store.put_secret(rule_id, &sec) {
+                        secret_warning = Some(format!(
+                            "Session saved, but failed to store encrypted Expect response: {err}"
+                        ));
+                    }
+                }
+            } else {
+                secret_warning = Some(
+                    "Session saved, but vault is locked/uninitialized so Expect response(s) were not stored."
+                        .to_owned(),
+                );
+            }
+        }
+        if self.vault_status == VaultStatus::Unlocked {
+            for old_rule_id in removed_expect_ids {
+                let _ = store.delete_secret(old_rule_id);
+            }
         }
 
         self.close_session_editor(window, cx);
@@ -1802,6 +2038,9 @@ impl SessionManagerPanel {
         }
         if self.vault_status == VaultStatus::Unlocked {
             let _ = store.delete_secret(profile.id);
+            for rule in &profile.expect_rules {
+                let _ = store.delete_secret(rule.id);
+            }
         }
         self.refresh_data_async(cx);
         self.set_info_notice(format!("Deleted session '{}'.", profile.name));
@@ -2842,6 +3081,7 @@ mod tests {
             keepalive_interval_secs: Some(15),
             serial: None,
             telnet: None,
+            expect_rules: Vec::new(),
         }
     }
 

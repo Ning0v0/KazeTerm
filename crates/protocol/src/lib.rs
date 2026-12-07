@@ -9,6 +9,7 @@ pub mod serial;
 pub mod sftp;
 pub mod ssh;
 pub mod telnet;
+pub mod zmodem;
 
 pub use forward::{PortForwardHandle, PortForwardManager};
 pub use jump::{JumpHopConfig, ProxyJumpChain};
@@ -35,6 +36,13 @@ pub use telnet::{
     DEFAULT_TELNET_CONNECT_TIMEOUT, OPT_ECHO, OPT_NAWS, OPT_SGA, OPT_TTYPE, TELNET_DO, TELNET_DONT,
     TELNET_IAC, TELNET_SB, TELNET_SE, TELNET_WILL, TELNET_WONT, TelnetParseOutput, TelnetParser,
     TelnetTransport, encode_naws_subnegotiation, escape_telnet_data,
+};
+pub use zmodem::{
+    CANFC32, CANFDX, CANOVIO, ChannelZmodemIo, TransportZmodemChannel, ZBIN, ZBIN32, ZCAN, ZCRCE,
+    ZCRCG, ZCRCQ, ZCRCW, ZDLE, ZEOF, ZFILE, ZFIN, ZHEX, ZMODEM_CANCEL_SEQ, ZPAD, ZRINIT, ZRPOS,
+    ZRQINIT, ZSKIP, ZmodemChannel, ZmodemDetectOutcome, ZmodemDetected, ZmodemDetector,
+    ZmodemHeader, ZmodemProgressCallback, ZmodemReceivedFile, ZmodemSentFile, crc16_zmodem,
+    crc32_zmodem, encode_subpacket, receive_zmodem, send_zmodem, zdle_decode, zdle_encode,
 };
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).

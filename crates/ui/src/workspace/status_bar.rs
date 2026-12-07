@@ -1,7 +1,7 @@
 //! Fixed slim bottom status bar displaying OS/arch, HiDPI scale, terminal geometry,
 //! dock states, autocomplete toggle, and live remote resource sparklines.
 
-use core_types::RemoteMetrics;
+use core_types::{RecordingFormat, RemoteMetrics, ZmodemDirection, ZmodemProgress};
 use gpui_kit::{
     Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, component::ActiveTheme as _, div, px, rgb,
@@ -153,6 +153,8 @@ pub struct StatusBarSnapshot {
     pub bottom_open: bool,
     pub autocomplete_enabled: bool,
     pub keyword_highlighting_enabled: bool,
+    pub recording_format: Option<RecordingFormat>,
+    pub zmodem_progress: Option<ZmodemProgress>,
     pub remote_metrics: Option<RemoteMetricsSummary>,
 }
 
@@ -388,7 +390,67 @@ pub fn render_status_bar(
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 this.toggle_keyword_highlighting(cx);
             })),
+        )
+        .child({
+            let is_recording = snapshot.recording_format.is_some();
+            let rec_label = match snapshot.recording_format {
+                Some(RecordingFormat::AsciinemaV2) => "REC · CAST",
+                Some(RecordingFormat::PlainText) => "REC · LOG",
+                None => "REC",
+            };
+            status_dot_chip(
+                rec_label,
+                is_recording,
+                if is_recording { danger } else { border },
+                elevated,
+                danger,
+                muted_fg,
+                foreground,
+            )
+            .id("statusbar-recording-toggle")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.toggle_active_recording(cx);
+            }))
+        });
+
+    if let Some(zm) = &snapshot.zmodem_progress {
+        let arrow = match zm.direction {
+            ZmodemDirection::Receive => "↓",
+            ZmodemDirection::Send => "↑",
+        };
+        let pct = zm
+            .fraction()
+            .map(|f| format!(" {:.0}%", f * 100.0))
+            .unwrap_or_default();
+        let file = if zm.file_name.trim().is_empty() {
+            "ZMODEM".to_owned()
+        } else {
+            zm.file_name.clone()
+        };
+        left_section = left_section.child(
+            div()
+                .id("statusbar-zmodem-cancel")
+                .cursor_pointer()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(RADIUS_INPUT))
+                .border_1()
+                .border_color(theme.primary)
+                .bg(elevated)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_xs()
+                .text_color(foreground)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.cancel_active_zmodem(cx);
+                }))
+                .child(div().size(px(6.0)).rounded_full().bg(theme.primary))
+                .child(format!("ZMODEM {arrow} {file}{pct} ×")),
         );
+    }
 
     if let Some(metrics) = &snapshot.remote_metrics {
         left_section = left_section

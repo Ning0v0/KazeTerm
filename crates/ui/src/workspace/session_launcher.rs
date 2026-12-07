@@ -5,8 +5,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use core_types::{
-    AuthMethod, PortForwardRule, ProtocolKind, SecretString, SerialConfig, SessionId,
-    SessionProfile, TabColor, TelnetConfig, VaultError,
+    AuthMethod, ExpectResponse, ExpectRule, PortForwardRule, ProtocolKind, SecretString,
+    SerialConfig, SessionId, SessionProfile, TabColor, TelnetConfig, VaultError,
 };
 use protocol::{JumpHopConfig, ReconnectPolicy, SshConfig};
 use vault::{VaultStatus, VaultStore};
@@ -82,6 +82,7 @@ pub struct SshLaunchPlan {
     pub jump_hops: Vec<JumpHopConfig>,
     pub target: SshConfig,
     pub port_forwards: Vec<PortForwardRule>,
+    pub expect_rules: Vec<ExpectRule>,
 }
 
 impl fmt::Debug for SshLaunchPlan {
@@ -93,6 +94,7 @@ impl fmt::Debug for SshLaunchPlan {
             .field("jump_hops_count", &self.jump_hops.len())
             .field("target", &self.target)
             .field("port_forwards_count", &self.port_forwards.len())
+            .field("expect_rules_count", &self.expect_rules.len())
             .finish()
     }
 }
@@ -104,6 +106,7 @@ pub struct SerialLaunchPlan {
     pub title: String,
     pub tab_color: Option<TabColor>,
     pub config: SerialConfig,
+    pub expect_rules: Vec<ExpectRule>,
 }
 
 /// Fully resolved Telnet connection plan ready to hand to `protocol::TelnetTransport`.
@@ -113,6 +116,42 @@ pub struct TelnetLaunchPlan {
     pub title: String,
     pub tab_color: Option<TabColor>,
     pub config: TelnetConfig,
+    pub expect_rules: Vec<ExpectRule>,
+}
+
+/// Hydrate [`ExpectRule`] responses from `vault` without exposing plaintext secrets in logs.
+pub fn resolve_expect_rules(
+    vault: &VaultStore,
+    profile: &SessionProfile,
+) -> Result<Vec<ExpectRule>, LaunchError> {
+    if profile.expect_rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needs_vault = profile
+        .expect_rules
+        .iter()
+        .any(|rule| rule.enabled && rule.has_stored_response);
+    if !needs_vault {
+        return Ok(profile.expect_rules.clone());
+    }
+
+    match vault.status().map_err(LaunchError::Vault)? {
+        VaultStatus::Unlocked => {}
+        VaultStatus::Locked | VaultStatus::Uninitialized => return Err(LaunchError::VaultLocked),
+    }
+
+    let mut resolved = Vec::with_capacity(profile.expect_rules.len());
+    for rule in &profile.expect_rules {
+        let mut next = rule.clone();
+        if rule.enabled
+            && rule.has_stored_response
+            && let Some(secret) = vault.get_secret(rule.id).map_err(LaunchError::from)?
+        {
+            next.response = ExpectResponse::from(secret);
+        }
+        resolved.push(next);
+    }
+    Ok(resolved)
 }
 
 /// Resolve a saved Serial [`SessionProfile`] into a validated launch plan.
@@ -147,11 +186,14 @@ pub fn resolve_serial_launch_plan(
         profile.name.clone()
     };
 
+    let expect_rules = resolve_expect_rules(vault, &profile)?;
+
     Ok(SerialLaunchPlan {
         session_id: profile.id,
         title,
         tab_color: profile.tab_color,
         config,
+        expect_rules,
     })
 }
 
@@ -187,11 +229,14 @@ pub fn resolve_telnet_launch_plan(
         profile.name.clone()
     };
 
+    let expect_rules = resolve_expect_rules(vault, &profile)?;
+
     Ok(TelnetLaunchPlan {
         session_id: profile.id,
         title,
         tab_color: profile.tab_color,
         config,
+        expect_rules,
     })
 }
 
@@ -232,6 +277,8 @@ pub fn resolve_ssh_launch_plan(
         profile.name.clone()
     };
 
+    let expect_rules = resolve_expect_rules(vault, &profile)?;
+
     Ok(SshLaunchPlan {
         session_id: profile.id,
         title,
@@ -239,6 +286,7 @@ pub fn resolve_ssh_launch_plan(
         jump_hops,
         target,
         port_forwards: profile.port_forwards,
+        expect_rules,
     })
 }
 
@@ -340,6 +388,7 @@ mod tests {
             keepalive_interval_secs: Some(15),
             serial: None,
             telnet: None,
+            expect_rules: Vec::new(),
         }
     }
 
@@ -622,6 +671,39 @@ mod tests {
         assert!(matches!(
             resolve_serial_launch_plan(&store, telnet_profile.id),
             Err(LaunchError::UnsupportedProtocol(ProtocolKind::Telnet))
+        ));
+    }
+
+    #[test]
+    fn resolve_expect_rules_hydrates_vault_secrets_and_enforces_lock() {
+        let dir = tempdir().expect("tempdir");
+        let store =
+            VaultStore::open_with_kdf(dir.path().join("vault.redb"), KdfParams::for_testing())
+                .expect("open vault");
+        store
+            .initialize(&SecretString::new("master-pass"))
+            .expect("init");
+
+        let mut rule = ExpectRule::new("Enable password:", "");
+        rule.has_stored_response = true;
+        let expect_secret = "enable-secret-42";
+        store
+            .put_secret(rule.id, &SecretString::new(expect_secret))
+            .expect("store expect secret");
+
+        let mut profile = SessionProfile::new("switch", ProtocolKind::Telnet, "10.1.1.1");
+        profile.expect_rules.push(rule);
+        store.upsert_session(&profile).expect("save profile");
+
+        let plan = resolve_telnet_launch_plan(&store, profile.id).expect("resolve unlocked");
+        assert_eq!(plan.expect_rules.len(), 1);
+        assert_eq!(plan.expect_rules[0].response.expose_secret(), expect_secret);
+        assert!(!format!("{plan:?}").contains(expect_secret));
+
+        store.lock();
+        assert!(matches!(
+            resolve_telnet_launch_plan(&store, profile.id),
+            Err(LaunchError::VaultLocked)
         ));
     }
 }
