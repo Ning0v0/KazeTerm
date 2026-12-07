@@ -401,6 +401,8 @@ fn finalize_putty_session(
         port_forwards,
         forward_agent,
         keepalive_interval_secs,
+        serial: None,
+        telnet: None,
     });
 }
 

@@ -12,6 +12,271 @@ pub fn new_session_id() -> SessionId {
     Uuid::new_v4()
 }
 
+/// Default Serial baud rate (`115200` bps).
+pub const DEFAULT_SERIAL_BAUD_RATE: u32 = 115_200;
+
+/// Common standard serial baud rates surfaced in session configuration presets.
+pub const COMMON_SERIAL_BAUD_RATES: &[u32] = &[
+    9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600,
+];
+
+/// Default TCP port for Telnet sessions (`23`).
+pub const DEFAULT_TELNET_PORT: u16 = 23;
+
+/// Default terminal type reported during Telnet `TTYPE` negotiation.
+pub const DEFAULT_TELNET_TERM_TYPE: &str = "xterm-256color";
+
+const fn default_serial_baud_rate() -> u32 {
+    DEFAULT_SERIAL_BAUD_RATE
+}
+
+const fn default_telnet_port() -> u16 {
+    DEFAULT_TELNET_PORT
+}
+
+/// Number of data bits per serial character frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialDataBits {
+    Five,
+    Six,
+    Seven,
+    #[default]
+    Eight,
+}
+
+impl SerialDataBits {
+    pub const ALL: [Self; 4] = [Self::Five, Self::Six, Self::Seven, Self::Eight];
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Five => 5,
+            Self::Six => 6,
+            Self::Seven => 7,
+            Self::Eight => 8,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Five => "5",
+            Self::Six => "6",
+            Self::Seven => "7",
+            Self::Eight => "8",
+        }
+    }
+}
+
+/// Number of stop bits per serial character frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialStopBits {
+    #[default]
+    One,
+    Two,
+}
+
+impl SerialStopBits {
+    pub const ALL: [Self; 2] = [Self::One, Self::Two];
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::One => "1",
+            Self::Two => "2",
+        }
+    }
+}
+
+/// Parity checking mode for a serial connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialParity {
+    #[default]
+    None,
+    Odd,
+    Even,
+}
+
+impl SerialParity {
+    pub const ALL: [Self; 3] = [Self::None, Self::Odd, Self::Even];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "N",
+            Self::Odd => "O",
+            Self::Even => "E",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Odd => "Odd",
+            Self::Even => "Even",
+        }
+    }
+}
+
+/// Flow control mode for a serial connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialFlowControl {
+    #[default]
+    None,
+    Software,
+    Hardware,
+}
+
+impl SerialFlowControl {
+    pub const ALL: [Self; 3] = [Self::None, Self::Software, Self::Hardware];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Software => "Software",
+            Self::Hardware => "Hardware",
+        }
+    }
+}
+
+/// Configuration for a serial port session (`SerialTransport`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SerialConfig {
+    /// OS serial port path or name (e.g., `/dev/ttyUSB0`, `/dev/cu.usbserial-*`, `COM3`).
+    #[serde(default)]
+    pub port_name: String,
+    #[serde(default = "default_serial_baud_rate")]
+    pub baud_rate: u32,
+    #[serde(default)]
+    pub data_bits: SerialDataBits,
+    #[serde(default)]
+    pub stop_bits: SerialStopBits,
+    #[serde(default)]
+    pub parity: SerialParity,
+    #[serde(default)]
+    pub flow_control: SerialFlowControl,
+}
+
+impl Default for SerialConfig {
+    fn default() -> Self {
+        Self {
+            port_name: String::new(),
+            baud_rate: DEFAULT_SERIAL_BAUD_RATE,
+            data_bits: SerialDataBits::default(),
+            stop_bits: SerialStopBits::default(),
+            parity: SerialParity::default(),
+            flow_control: SerialFlowControl::default(),
+        }
+    }
+}
+
+impl SerialConfig {
+    pub fn new(port_name: impl Into<String>) -> Self {
+        Self {
+            port_name: port_name.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_baud_rate(mut self, baud_rate: u32) -> Self {
+        self.baud_rate = baud_rate;
+        self
+    }
+
+    pub fn with_data_bits(mut self, data_bits: SerialDataBits) -> Self {
+        self.data_bits = data_bits;
+        self
+    }
+
+    pub fn with_stop_bits(mut self, stop_bits: SerialStopBits) -> Self {
+        self.stop_bits = stop_bits;
+        self
+    }
+
+    pub fn with_parity(mut self, parity: SerialParity) -> Self {
+        self.parity = parity;
+        self
+    }
+
+    pub fn with_flow_control(mut self, flow_control: SerialFlowControl) -> Self {
+        self.flow_control = flow_control;
+        self
+    }
+
+    /// Compact human-readable serial framing summary (e.g. `"115200 8N1"`).
+    pub fn summary(&self) -> String {
+        format!(
+            "{} {}{}{}",
+            self.baud_rate,
+            self.data_bits.as_u8(),
+            self.parity.short_label(),
+            self.stop_bits.as_u8()
+        )
+    }
+}
+
+/// Configuration for a Telnet session (`TelnetTransport`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TelnetConfig {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_telnet_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_type: Option<String>,
+}
+
+impl Default for TelnetConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: DEFAULT_TELNET_PORT,
+            term_type: None,
+        }
+    }
+}
+
+impl TelnetConfig {
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    pub fn with_term_type(mut self, term_type: impl Into<String>) -> Self {
+        let trimmed = term_type.into();
+        let trimmed = trimmed.trim();
+        self.term_type = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        self
+    }
+
+    /// Effective terminal type advertised during Telnet `TTYPE` subnegotiation.
+    pub fn effective_term_type(&self) -> &str {
+        self.term_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TELNET_TERM_TYPE)
+    }
+}
+
 /// Supported session transport protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,10 +422,21 @@ pub struct SessionProfile {
     /// KeepAlive probe interval in seconds (`ServerAliveInterval`), or `None` when disabled.
     #[serde(default)]
     pub keepalive_interval_secs: Option<u32>,
+    /// Optional Serial transport settings (used when `protocol == ProtocolKind::Serial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialConfig>,
+    /// Optional Telnet transport settings (used when `protocol == ProtocolKind::Telnet`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet: Option<TelnetConfig>,
 }
 
 impl SessionProfile {
     pub fn new(name: impl Into<String>, protocol: ProtocolKind, host: impl Into<String>) -> Self {
+        let host = host.into();
+        let port = protocol.default_port().unwrap_or(0);
+        let serial = (protocol == ProtocolKind::Serial).then(|| SerialConfig::new(host.clone()));
+        let telnet = (protocol == ProtocolKind::Telnet)
+            .then(|| TelnetConfig::new(host.clone()).with_port(port));
         Self {
             id: new_session_id(),
             name: name.into(),
@@ -168,15 +444,50 @@ impl SessionProfile {
             folder: Vec::new(),
             tags: Vec::new(),
             tab_color: None,
-            host: host.into(),
-            port: protocol.default_port().unwrap_or(0),
+            host,
+            port,
             username: None,
             auth: AuthMethod::Agent,
             jump_hosts: Vec::new(),
             port_forwards: Vec::new(),
             forward_agent: false,
             keepalive_interval_secs: None,
+            serial,
+            telnet,
         }
+    }
+
+    /// Resolve effective [`SerialConfig`], backfilling `port_name` from `host` for legacy/imported profiles.
+    pub fn effective_serial_config(&self) -> SerialConfig {
+        let mut cfg = self.serial.clone().unwrap_or_default();
+        if cfg.port_name.trim().is_empty() && !self.host.trim().is_empty() {
+            cfg.port_name = self.host.trim().to_owned();
+        }
+        cfg
+    }
+
+    /// Resolve effective [`TelnetConfig`], backfilling `host`/`port` for legacy/imported profiles.
+    pub fn effective_telnet_config(&self) -> TelnetConfig {
+        let mut cfg = self.telnet.clone().unwrap_or_else(|| TelnetConfig {
+            host: self.host.clone(),
+            port: if self.port > 0 {
+                self.port
+            } else {
+                DEFAULT_TELNET_PORT
+            },
+            term_type: None,
+        });
+        if cfg.host.trim().is_empty() && !self.host.trim().is_empty() {
+            cfg.host = self.host.trim().to_owned();
+        }
+        if cfg.port == 0 {
+            cfg.port = if self.port > 0 {
+                self.port
+            } else {
+                DEFAULT_TELNET_PORT
+            };
+        }
+        cfg
     }
 }
 
@@ -220,6 +531,8 @@ mod tests {
             ],
             forward_agent: true,
             keepalive_interval_secs: Some(30),
+            serial: None,
+            telnet: None,
         };
 
         let json = serde_json::to_string(&profile).expect("serialize profile");
@@ -250,6 +563,82 @@ mod tests {
         assert!(decoded.port_forwards.is_empty());
         assert!(!decoded.forward_agent);
         assert_eq!(decoded.keepalive_interval_secs, None);
+        assert_eq!(decoded.serial, None);
+        assert_eq!(decoded.telnet, None);
+    }
+
+    #[test]
+    fn serial_and_telnet_configs_default_round_trip_and_fallback() {
+        let default_serial: SerialConfig =
+            serde_json::from_str("{}").expect("deserialize default serial config");
+        assert_eq!(default_serial.port_name, "");
+        assert_eq!(default_serial.baud_rate, DEFAULT_SERIAL_BAUD_RATE);
+        assert_eq!(default_serial.data_bits, SerialDataBits::Eight);
+        assert_eq!(default_serial.stop_bits, SerialStopBits::One);
+        assert_eq!(default_serial.parity, SerialParity::None);
+        assert_eq!(default_serial.flow_control, SerialFlowControl::None);
+        assert_eq!(default_serial.summary(), "115200 8N1");
+
+        let default_telnet: TelnetConfig =
+            serde_json::from_str("{}").expect("deserialize default telnet config");
+        assert_eq!(default_telnet.host, "");
+        assert_eq!(default_telnet.port, DEFAULT_TELNET_PORT);
+        assert_eq!(default_telnet.term_type, None);
+        assert_eq!(
+            default_telnet.effective_term_type(),
+            DEFAULT_TELNET_TERM_TYPE
+        );
+
+        let mut serial_profile = SessionProfile::new("uart0", ProtocolKind::Serial, "/dev/ttyUSB0");
+        serial_profile.serial = Some(
+            SerialConfig::new("/dev/ttyUSB0")
+                .with_baud_rate(9_600)
+                .with_data_bits(SerialDataBits::Seven)
+                .with_stop_bits(SerialStopBits::Two)
+                .with_parity(SerialParity::Even)
+                .with_flow_control(SerialFlowControl::Hardware),
+        );
+        let serial_json = serde_json::to_string(&serial_profile).expect("serialize serial profile");
+        let decoded_serial: SessionProfile =
+            serde_json::from_str(&serial_json).expect("deserialize serial profile");
+        assert_eq!(decoded_serial, serial_profile);
+        assert_eq!(
+            decoded_serial.effective_serial_config().summary(),
+            "9600 7E2"
+        );
+
+        // Legacy/imported profile without explicit `serial`/`telnet` sub-structs backfills from host/port.
+        let mut legacy_serial = SessionProfile::new("legacy-ser", ProtocolKind::Serial, "COM4");
+        legacy_serial.serial = None;
+        assert_eq!(legacy_serial.effective_serial_config().port_name, "COM4");
+        assert_eq!(legacy_serial.effective_serial_config().baud_rate, 115_200);
+
+        let mut legacy_telnet =
+            SessionProfile::new("legacy-tel", ProtocolKind::Telnet, "switch.corp");
+        legacy_telnet.telnet = None;
+        legacy_telnet.port = 2323;
+        let eff_telnet = legacy_telnet.effective_telnet_config();
+        assert_eq!(eff_telnet.host, "switch.corp");
+        assert_eq!(eff_telnet.port, 2323);
+        assert_eq!(eff_telnet.effective_term_type(), "xterm-256color");
+
+        let mut custom_telnet =
+            SessionProfile::new("vt100-tel", ProtocolKind::Telnet, "bbs.example.org");
+        custom_telnet.telnet = Some(
+            TelnetConfig::new("bbs.example.org")
+                .with_port(23)
+                .with_term_type("vt100"),
+        );
+        let telnet_json = serde_json::to_string(&custom_telnet).expect("serialize telnet profile");
+        let decoded_telnet: SessionProfile =
+            serde_json::from_str(&telnet_json).expect("deserialize telnet profile");
+        assert_eq!(decoded_telnet, custom_telnet);
+        assert_eq!(
+            decoded_telnet
+                .effective_telnet_config()
+                .effective_term_type(),
+            "vt100"
+        );
     }
 
     #[test]

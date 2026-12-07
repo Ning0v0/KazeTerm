@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_types::{
-    AuthMethod, ProtocolKind, SecretString, SessionId, SessionProfile, TabColor, VaultResult,
-    new_session_id,
+    AuthMethod, DEFAULT_SERIAL_BAUD_RATE, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TERM_TYPE,
+    ProtocolKind, SecretString, SerialConfig, SerialDataBits, SerialFlowControl, SerialParity,
+    SerialStopBits, SessionId, SessionProfile, TabColor, TelnetConfig, VaultResult, new_session_id,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::{
@@ -27,6 +28,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, rgb,
 };
+use protocol::{SerialPortDescriptor, list_serial_ports};
 use vault::{
     FolderNode, ImportReport, SessionTree, VaultStatus, VaultStore, format_folder_path,
     parse_folder_path,
@@ -121,6 +123,7 @@ impl Global for WorkspaceVaultHandle {}
 
 /// Flattened display row for headless and UI rendering of the session tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SessionTreeRow {
     Folder {
         path: String,
@@ -383,6 +386,52 @@ fn format_import_report_banner(source: &str, report: &ImportReport, path: &Path)
     msg
 }
 
+/// Short protocol badge displayed on session rows (`SSH`, `LOCAL`, `SER`, `TEL`).
+pub fn protocol_badge(protocol: ProtocolKind) -> &'static str {
+    match protocol {
+        ProtocolKind::Ssh => "SSH",
+        ProtocolKind::LocalPty => "LOCAL",
+        ProtocolKind::Serial => "SER",
+        ProtocolKind::Telnet => "TEL",
+    }
+}
+
+/// Concise protocol-aware target subtitle displayed beneath a session row name.
+pub fn format_session_subtitle(profile: &SessionProfile) -> String {
+    match profile.protocol {
+        ProtocolKind::LocalPty => "Local PTY".to_owned(),
+        ProtocolKind::Serial => {
+            let cfg = profile.effective_serial_config();
+            if cfg.port_name.trim().is_empty() {
+                cfg.summary()
+            } else {
+                format!("{} · {}", cfg.port_name, cfg.summary())
+            }
+        }
+        ProtocolKind::Telnet => {
+            let cfg = profile.effective_telnet_config();
+            if cfg.port != DEFAULT_TELNET_PORT {
+                format!("{}:{}", cfg.host, cfg.port)
+            } else {
+                cfg.host
+            }
+        }
+        ProtocolKind::Ssh => {
+            let user_prefix = profile
+                .username
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(|u| format!("{u}@"))
+                .unwrap_or_default();
+            if profile.port > 0 && profile.port != 22 {
+                format!("{user_prefix}{}:{}", profile.host, profile.port)
+            } else {
+                format!("{user_prefix}{}", profile.host)
+            }
+        }
+    }
+}
+
 /// Split a comma-separated tag input into trimmed, deduplicated tags.
 pub fn parse_tags_csv(input: &str) -> Vec<String> {
     let mut seen_lower = HashSet::new();
@@ -475,6 +524,16 @@ struct SessionEditorState {
     secret: Entity<InputState>,
     tags: Entity<InputState>,
     keepalive: Entity<InputState>,
+    serial_baud_rate: Entity<InputState>,
+    serial_data_bits: SerialDataBits,
+    serial_stop_bits: SerialStopBits,
+    serial_parity: SerialParity,
+    serial_flow_control: SerialFlowControl,
+    serial_ports: Vec<SerialPortDescriptor>,
+    serial_ports_loading: bool,
+    serial_ports_error: Option<String>,
+    telnet_term_type: Entity<InputState>,
+    error: Option<String>,
 }
 
 /// Immutable snapshot of the live session editor for the workspace-level modal overlay.
@@ -496,13 +555,19 @@ pub(crate) struct SessionEditorView {
     pub secret: Entity<InputState>,
     pub tags: Entity<InputState>,
     pub keepalive: Entity<InputState>,
+    pub serial_baud_rate: Entity<InputState>,
+    pub serial_data_bits: SerialDataBits,
+    pub serial_stop_bits: SerialStopBits,
+    pub serial_parity: SerialParity,
+    pub serial_flow_control: SerialFlowControl,
+    pub serial_ports: Vec<SerialPortDescriptor>,
+    pub serial_ports_loading: bool,
+    pub serial_ports_error: Option<String>,
+    pub telnet_term_type: Entity<InputState>,
+    pub error: Option<String>,
 }
 
 impl SessionEditorView {
-    pub fn is_ssh(&self) -> bool {
-        self.protocol == ProtocolKind::Ssh
-    }
-
     pub fn is_public_key(&self) -> bool {
         self.auth_kind == AuthKind::PublicKey
     }
@@ -531,6 +596,7 @@ pub struct SessionManagerPanel {
     vault_drawer_seq: u64,
     importing: bool,
     refresh_seq: u64,
+    serial_ports_seq: u64,
     session_editor: Option<SessionEditorState>,
     folder_editor: Option<FolderEditorState>,
     notice: Option<NoticeBanner>,
@@ -601,6 +667,7 @@ impl SessionManagerPanel {
             vault_drawer_seq: 0,
             importing: false,
             refresh_seq: 0,
+            serial_ports_seq: 0,
             session_editor: None,
             folder_editor: None,
             notice: None,
@@ -962,19 +1029,35 @@ impl SessionManagerPanel {
             .map(|p| format_folder_path(&p.folder))
             .unwrap_or_default();
         let tags_str = existing.map(|p| p.tags.join(", ")).unwrap_or_default();
-        let port_str = existing
-            .map(|p| {
-                if p.port == 0 {
-                    String::new()
-                } else {
-                    p.port.to_string()
-                }
-            })
-            .unwrap_or_else(|| "22".to_owned());
+        let port_str = match existing {
+            Some(p) if p.protocol == ProtocolKind::Telnet => {
+                p.effective_telnet_config().port.to_string()
+            }
+            Some(p) if p.port > 0 => p.port.to_string(),
+            Some(_) => String::new(),
+            None => "22".to_owned(),
+        };
         let keepalive_str = existing
             .and_then(|p| p.keepalive_interval_secs)
             .map(|s| s.to_string())
             .unwrap_or_else(|| "15".to_owned());
+        let serial_cfg = existing
+            .map(SessionProfile::effective_serial_config)
+            .unwrap_or_default();
+        let telnet_cfg = existing
+            .map(SessionProfile::effective_telnet_config)
+            .unwrap_or_default();
+        let initial_host_val = match existing {
+            Some(p) if p.protocol == ProtocolKind::Serial => serial_cfg.port_name.clone(),
+            Some(p) if p.protocol == ProtocolKind::Telnet => telnet_cfg.host.clone(),
+            Some(p) => p.host.clone(),
+            None => String::new(),
+        };
+        let host_placeholder = match protocol {
+            ProtocolKind::Ssh | ProtocolKind::Telnet => "Host / IP",
+            ProtocolKind::Serial => "/dev/ttyUSB0 or COM3",
+            ProtocolKind::LocalPty => "Shell command (optional)",
+        };
 
         let name = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("Display name");
@@ -991,9 +1074,9 @@ impl SessionManagerPanel {
             st
         });
         let host = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("Host / Shell command");
-            if let Some(p) = existing {
-                st.set_value(p.host.clone(), window, cx);
+            let mut st = InputState::new(window, cx).placeholder(host_placeholder);
+            if !initial_host_val.is_empty() {
+                st.set_value(initial_host_val, window, cx);
             }
             st
         });
@@ -1035,6 +1118,21 @@ impl SessionManagerPanel {
             st.set_value(keepalive_str, window, cx);
             st
         });
+        let serial_baud_rate = cx.new(|cx| {
+            let mut st =
+                InputState::new(window, cx).placeholder(DEFAULT_SERIAL_BAUD_RATE.to_string());
+            st.set_value(serial_cfg.baud_rate.to_string(), window, cx);
+            st
+        });
+        let telnet_term_type = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(DEFAULT_TELNET_TERM_TYPE);
+            if let Some(term) = telnet_cfg.term_type.as_deref()
+                && !term.trim().is_empty()
+            {
+                st.set_value(term.to_owned(), window, cx);
+            }
+            st
+        });
 
         let focus_target = name.read(cx).focus_handle(cx);
         self.folder_editor = None;
@@ -1057,7 +1155,20 @@ impl SessionManagerPanel {
             secret,
             tags,
             keepalive,
+            serial_baud_rate,
+            serial_data_bits: serial_cfg.data_bits,
+            serial_stop_bits: serial_cfg.stop_bits,
+            serial_parity: serial_cfg.parity,
+            serial_flow_control: serial_cfg.flow_control,
+            serial_ports: Vec::new(),
+            serial_ports_loading: false,
+            serial_ports_error: None,
+            telnet_term_type,
+            error: None,
         });
+        if protocol == ProtocolKind::Serial {
+            self.refresh_serial_ports(cx);
+        }
         window.focus(&focus_target, cx);
         self.notify_workspace(cx);
         cx.notify();
@@ -1109,16 +1220,181 @@ impl SessionManagerPanel {
             secret: editor.secret.clone(),
             tags: editor.tags.clone(),
             keepalive: editor.keepalive.clone(),
+            serial_baud_rate: editor.serial_baud_rate.clone(),
+            serial_data_bits: editor.serial_data_bits,
+            serial_stop_bits: editor.serial_stop_bits,
+            serial_parity: editor.serial_parity,
+            serial_flow_control: editor.serial_flow_control,
+            serial_ports: editor.serial_ports.clone(),
+            serial_ports_loading: editor.serial_ports_loading,
+            serial_ports_error: editor.serial_ports_error.clone(),
+            telnet_term_type: editor.telnet_term_type.clone(),
+            error: editor.error.clone(),
         })
+    }
+
+    pub(crate) fn refresh_serial_ports(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.session_editor.as_mut() else {
+            return;
+        };
+        editor.serial_ports_loading = true;
+        editor.serial_ports_error = None;
+        self.serial_ports_seq = self.serial_ports_seq.wrapping_add(1);
+        let seq = self.serial_ports_seq;
+        self.notify_workspace(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = tokio_handle()
+                .spawn_blocking(list_serial_ports)
+                .await
+                .unwrap_or_else(|err| {
+                    Err(core_types::TransportError::Connection(format!(
+                        "serial port discovery panicked: {err}"
+                    )))
+                });
+            let _ = this.update(cx, |panel, cx| {
+                if panel.serial_ports_seq != seq {
+                    return;
+                }
+                if let Some(editor) = panel.session_editor.as_mut() {
+                    editor.serial_ports_loading = false;
+                    match result {
+                        Ok(ports) => {
+                            editor.serial_ports = ports;
+                            editor.serial_ports_error = None;
+                        }
+                        Err(err) => {
+                            editor.serial_ports_error = Some(err.to_string());
+                        }
+                    }
+                    panel.notify_workspace(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_session_editor_protocol(
         &mut self,
         protocol: ProtocolKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut should_scan_serial = false;
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.protocol = protocol;
+            editor.error = None;
+            let current_port = editor.port.read(cx).value().trim().to_owned();
+            match protocol {
+                ProtocolKind::Ssh if current_port.is_empty() || current_port == "23" => {
+                    editor
+                        .port
+                        .update(cx, |s, cx| s.set_value("22", window, cx));
+                }
+                ProtocolKind::Telnet if current_port.is_empty() || current_port == "22" => {
+                    editor
+                        .port
+                        .update(cx, |s, cx| s.set_value("23", window, cx));
+                }
+                ProtocolKind::Serial => {
+                    should_scan_serial =
+                        editor.serial_ports.is_empty() && !editor.serial_ports_loading;
+                }
+                _ => {}
+            }
+        }
+        if should_scan_serial {
+            self.refresh_serial_ports(cx);
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_serial_port(
+        &mut self,
+        port_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_ref() {
+            editor
+                .host
+                .update(cx, |s, cx| s.set_value(port_name, window, cx));
+        }
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.error = None;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_serial_baud_rate(
+        &mut self,
+        baud_rate: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_ref() {
+            editor
+                .serial_baud_rate
+                .update(cx, |s, cx| s.set_value(baud_rate.to_string(), window, cx));
+        }
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.error = None;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_serial_data_bits(
+        &mut self,
+        data_bits: SerialDataBits,
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = self.session_editor.as_mut() {
-            editor.protocol = protocol;
+            editor.serial_data_bits = data_bits;
+            editor.error = None;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_serial_stop_bits(
+        &mut self,
+        stop_bits: SerialStopBits,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.serial_stop_bits = stop_bits;
+            editor.error = None;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_serial_parity(
+        &mut self,
+        parity: SerialParity,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.serial_parity = parity;
+            editor.error = None;
+        }
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_editor_serial_flow_control(
+        &mut self,
+        flow_control: SerialFlowControl,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.serial_flow_control = flow_control;
+            editor.error = None;
         }
         self.notify_workspace(cx);
         cx.notify();
@@ -1184,6 +1460,16 @@ impl SessionManagerPanel {
         self.close_session_editor(window, cx);
     }
 
+    fn set_session_editor_error(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let msg = msg.into();
+        if let Some(editor) = self.session_editor.as_mut() {
+            editor.error = Some(msg.clone());
+        }
+        self.set_error_notice(msg);
+        self.notify_workspace(cx);
+        cx.notify();
+    }
+
     fn save_session_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.session_editor.as_ref() else {
             return;
@@ -1198,20 +1484,31 @@ impl SessionManagerPanel {
         let secret_val = editor.secret.read(cx).value().to_string();
         let tags_val = editor.tags.read(cx).value().to_string();
         let keepalive_raw = editor.keepalive.read(cx).value().trim().to_owned();
+        let baud_raw = editor.serial_baud_rate.read(cx).value().trim().to_owned();
+        let telnet_term_raw = editor.telnet_term_type.read(cx).value().trim().to_owned();
 
         if name_val.is_empty() {
-            self.set_error_notice("Session name cannot be empty.");
-            cx.notify();
+            self.set_session_editor_error("Session name cannot be empty.", cx);
             return;
         }
-        if editor.protocol == ProtocolKind::Ssh && host_val.is_empty() {
-            self.set_error_notice("SSH host cannot be empty.");
-            cx.notify();
-            return;
+        match editor.protocol {
+            ProtocolKind::Ssh if host_val.is_empty() => {
+                self.set_session_editor_error("SSH host cannot be empty.", cx);
+                return;
+            }
+            ProtocolKind::Serial if host_val.is_empty() => {
+                self.set_session_editor_error("Serial port path/name cannot be empty.", cx);
+                return;
+            }
+            ProtocolKind::Telnet if host_val.is_empty() => {
+                self.set_session_editor_error("Telnet host cannot be empty.", cx);
+                return;
+            }
+            _ => {}
         }
 
         let port = match editor.protocol {
-            ProtocolKind::LocalPty => 0,
+            ProtocolKind::LocalPty | ProtocolKind::Serial => 0,
             ProtocolKind::Ssh => {
                 if port_raw.is_empty() {
                     22
@@ -1219,14 +1516,68 @@ impl SessionManagerPanel {
                     match port_raw.parse::<u16>() {
                         Ok(p) if p > 0 => p,
                         _ => {
-                            self.set_error_notice("SSH port must be a number between 1 and 65535.");
-                            cx.notify();
+                            self.set_session_editor_error(
+                                "SSH port must be a number between 1 and 65535.",
+                                cx,
+                            );
                             return;
                         }
                     }
                 }
             }
-            _ => 0,
+            ProtocolKind::Telnet => {
+                if port_raw.is_empty() {
+                    DEFAULT_TELNET_PORT
+                } else {
+                    match port_raw.parse::<u16>() {
+                        Ok(p) if p > 0 => p,
+                        _ => {
+                            self.set_session_editor_error(
+                                "Telnet port must be a number between 1 and 65535.",
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        let serial = if editor.protocol == ProtocolKind::Serial {
+            let baud_rate = if baud_raw.is_empty() {
+                DEFAULT_SERIAL_BAUD_RATE
+            } else {
+                match baud_raw.parse::<u32>() {
+                    Ok(b) if b > 0 => b,
+                    _ => {
+                        self.set_session_editor_error(
+                            "Serial baud rate must be a positive integer.",
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            };
+            Some(
+                SerialConfig::new(host_val.clone())
+                    .with_baud_rate(baud_rate)
+                    .with_data_bits(editor.serial_data_bits)
+                    .with_stop_bits(editor.serial_stop_bits)
+                    .with_parity(editor.serial_parity)
+                    .with_flow_control(editor.serial_flow_control),
+            )
+        } else {
+            None
+        };
+
+        let telnet = if editor.protocol == ProtocolKind::Telnet {
+            let mut cfg = TelnetConfig::new(host_val.clone()).with_port(port);
+            if !telnet_term_raw.is_empty() {
+                cfg = cfg.with_term_type(telnet_term_raw);
+            }
+            Some(cfg)
+        } else {
+            None
         };
 
         let auth = match editor.protocol {
@@ -1235,8 +1586,10 @@ impl SessionManagerPanel {
                 AuthKind::Password => AuthMethod::Password,
                 AuthKind::PublicKey => {
                     if key_path_val.is_empty() {
-                        self.set_error_notice("Public Key auth requires an identity file path.");
-                        cx.notify();
+                        self.set_session_editor_error(
+                            "Public Key auth requires an identity file path.",
+                            cx,
+                        );
                         return;
                     }
                     AuthMethod::PublicKey {
@@ -1272,27 +1625,29 @@ impl SessionManagerPanel {
                 host_val
             },
             port,
-            username: if user_val.is_empty() {
-                None
-            } else {
+            username: if editor.protocol == ProtocolKind::Ssh && !user_val.is_empty() {
                 Some(user_val)
+            } else {
+                None
             },
             auth,
             jump_hosts,
             port_forwards: editor.existing_forwards.clone(),
-            forward_agent: editor.forward_agent,
-            keepalive_interval_secs,
+            forward_agent: editor.protocol == ProtocolKind::Ssh && editor.forward_agent,
+            keepalive_interval_secs: (editor.protocol == ProtocolKind::Ssh)
+                .then_some(keepalive_interval_secs)
+                .flatten(),
+            serial,
+            telnet,
         };
 
         let Ok(store) = self.vault_store().map(Arc::clone) else {
-            self.set_error_notice("Session vault is unavailable.");
-            cx.notify();
+            self.set_session_editor_error("Session vault is unavailable.", cx);
             return;
         };
 
         if let Err(err) = store.upsert_session(&profile) {
-            self.set_error_notice(format!("Failed to save session: {err}"));
-            cx.notify();
+            self.set_session_editor_error(format!("Failed to save session: {err}"), cx);
             return;
         }
 
@@ -2225,28 +2580,8 @@ impl SessionManagerPanel {
                 }
                 SessionTreeRow::Session { profile, depth } => {
                     let indent = px((*depth as f32) * 12.0);
-                    let proto_badge = match profile.protocol {
-                        ProtocolKind::Ssh => "SSH",
-                        ProtocolKind::LocalPty => "LOCAL",
-                        ProtocolKind::Serial => "SERIAL",
-                        ProtocolKind::Telnet => "TELNET",
-                    };
-                    let subtitle = match profile.protocol {
-                        ProtocolKind::LocalPty => "Local PTY".to_owned(),
-                        _ => {
-                            let user_prefix = profile
-                                .username
-                                .as_deref()
-                                .filter(|u| !u.is_empty())
-                                .map(|u| format!("{u}@"))
-                                .unwrap_or_default();
-                            if profile.port > 0 && profile.port != 22 {
-                                format!("{user_prefix}{}:{}", profile.host, profile.port)
-                            } else {
-                                format!("{user_prefix}{}", profile.host)
-                            }
-                        }
-                    };
+                    let proto_badge = protocol_badge(profile.protocol);
+                    let subtitle = format_session_subtitle(profile);
                     let dot_color = profile
                         .tab_color
                         .map(tab_color_to_hsla)
@@ -2505,6 +2840,8 @@ mod tests {
             port_forwards: Vec::new(),
             forward_agent: false,
             keepalive_interval_secs: Some(15),
+            serial: None,
+            telnet: None,
         }
     }
 
@@ -2713,5 +3050,30 @@ mod tests {
         assert_eq!(monitor.lock_generation(), 1);
         // Subsequent checks remain no-ops while already locked.
         assert!(!monitor.check_and_lock_at(&store, 5000));
+    }
+
+    #[test]
+    fn protocol_badge_and_subtitle_format_serial_and_telnet_cleanly() {
+        assert_eq!(protocol_badge(ProtocolKind::Ssh), "SSH");
+        assert_eq!(protocol_badge(ProtocolKind::LocalPty), "LOCAL");
+        assert_eq!(protocol_badge(ProtocolKind::Serial), "SER");
+        assert_eq!(protocol_badge(ProtocolKind::Telnet), "TEL");
+
+        let mut serial = SessionProfile::new("uart", ProtocolKind::Serial, "/dev/ttyUSB0");
+        serial.serial = Some(
+            SerialConfig::new("/dev/ttyUSB0")
+                .with_baud_rate(9_600)
+                .with_data_bits(SerialDataBits::Seven)
+                .with_parity(SerialParity::Odd)
+                .with_stop_bits(SerialStopBits::Two),
+        );
+        assert_eq!(format_session_subtitle(&serial), "/dev/ttyUSB0 · 9600 7O2");
+
+        let telnet_default = SessionProfile::new("sw", ProtocolKind::Telnet, "10.0.0.1");
+        assert_eq!(format_session_subtitle(&telnet_default), "10.0.0.1");
+
+        let mut telnet_custom = SessionProfile::new("bbs", ProtocolKind::Telnet, "bbs.org");
+        telnet_custom.telnet = Some(TelnetConfig::new("bbs.org").with_port(2323));
+        assert_eq!(format_session_subtitle(&telnet_custom), "bbs.org:2323");
     }
 }

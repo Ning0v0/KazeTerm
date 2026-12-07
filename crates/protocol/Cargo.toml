@@ -11,6 +11,7 @@ core-types.workspace = true
 portable-pty.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
+serialport.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 

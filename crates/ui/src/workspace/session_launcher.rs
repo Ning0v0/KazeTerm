@@ -5,8 +5,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use core_types::{
-    AuthMethod, PortForwardRule, ProtocolKind, SecretString, SessionId, SessionProfile, TabColor,
-    VaultError,
+    AuthMethod, PortForwardRule, ProtocolKind, SecretString, SerialConfig, SessionId,
+    SessionProfile, TabColor, TelnetConfig, VaultError,
 };
 use protocol::{JumpHopConfig, ReconnectPolicy, SshConfig};
 use vault::{VaultStatus, VaultStore};
@@ -35,6 +35,7 @@ pub enum LaunchError {
     MissingJumpHost(SessionId),
     JumpCycle(SessionId),
     UnsupportedProtocol(ProtocolKind),
+    InvalidConfig(String),
 }
 
 impl fmt::Display for LaunchError {
@@ -50,6 +51,7 @@ impl fmt::Display for LaunchError {
             Self::UnsupportedProtocol(protocol) => {
                 write!(f, "unsupported protocol for launch: {protocol:?}")
             }
+            Self::InvalidConfig(msg) => write!(f, "invalid session configuration: {msg}"),
         }
     }
 }
@@ -93,6 +95,104 @@ impl fmt::Debug for SshLaunchPlan {
             .field("port_forwards_count", &self.port_forwards.len())
             .finish()
     }
+}
+
+/// Fully resolved Serial connection plan ready to hand to `protocol::SerialTransport`.
+#[derive(Debug, Clone)]
+pub struct SerialLaunchPlan {
+    pub session_id: SessionId,
+    pub title: String,
+    pub tab_color: Option<TabColor>,
+    pub config: SerialConfig,
+}
+
+/// Fully resolved Telnet connection plan ready to hand to `protocol::TelnetTransport`.
+#[derive(Debug, Clone)]
+pub struct TelnetLaunchPlan {
+    pub session_id: SessionId,
+    pub title: String,
+    pub tab_color: Option<TabColor>,
+    pub config: TelnetConfig,
+}
+
+/// Resolve a saved Serial [`SessionProfile`] into a validated launch plan.
+pub fn resolve_serial_launch_plan(
+    vault: &VaultStore,
+    session_id: SessionId,
+) -> Result<SerialLaunchPlan, LaunchError> {
+    let profile = vault
+        .get_session(session_id)
+        .map_err(LaunchError::Vault)?
+        .ok_or(LaunchError::SessionNotFound(session_id))?;
+
+    if profile.protocol != ProtocolKind::Serial {
+        return Err(LaunchError::UnsupportedProtocol(profile.protocol));
+    }
+
+    let config = profile.effective_serial_config();
+    if config.port_name.trim().is_empty() {
+        return Err(LaunchError::InvalidConfig(
+            "serial port path/name cannot be empty".to_owned(),
+        ));
+    }
+    if config.baud_rate == 0 {
+        return Err(LaunchError::InvalidConfig(
+            "serial baud rate must be greater than zero".to_owned(),
+        ));
+    }
+
+    let title = if profile.name.trim().is_empty() {
+        config.port_name.clone()
+    } else {
+        profile.name.clone()
+    };
+
+    Ok(SerialLaunchPlan {
+        session_id: profile.id,
+        title,
+        tab_color: profile.tab_color,
+        config,
+    })
+}
+
+/// Resolve a saved Telnet [`SessionProfile`] into a validated launch plan.
+pub fn resolve_telnet_launch_plan(
+    vault: &VaultStore,
+    session_id: SessionId,
+) -> Result<TelnetLaunchPlan, LaunchError> {
+    let profile = vault
+        .get_session(session_id)
+        .map_err(LaunchError::Vault)?
+        .ok_or(LaunchError::SessionNotFound(session_id))?;
+
+    if profile.protocol != ProtocolKind::Telnet {
+        return Err(LaunchError::UnsupportedProtocol(profile.protocol));
+    }
+
+    let config = profile.effective_telnet_config();
+    if config.host.trim().is_empty() {
+        return Err(LaunchError::InvalidConfig(
+            "telnet host cannot be empty".to_owned(),
+        ));
+    }
+    if config.port == 0 {
+        return Err(LaunchError::InvalidConfig(
+            "telnet port must be between 1 and 65535".to_owned(),
+        ));
+    }
+
+    let title = if profile.name.trim().is_empty() {
+        config.host.clone()
+    } else {
+        profile.name.clone()
+    };
+
+    Ok(TelnetLaunchPlan {
+        session_id: profile.id,
+        title,
+        tab_color: profile.tab_color,
+        config,
+    })
 }
 
 /// Resolve an SSH [`SessionProfile`] and its recursive `jump_hosts` chain into a launch plan.
@@ -238,6 +338,8 @@ mod tests {
             port_forwards: Vec::new(),
             forward_agent: false,
             keepalive_interval_secs: Some(15),
+            serial: None,
+            telnet: None,
         }
     }
 
@@ -433,6 +535,93 @@ mod tests {
         assert!(matches!(
             resolve_ssh_launch_plan(&store, node_a.id),
             Err(LaunchError::JumpCycle(id)) if id == node_a.id
+        ));
+    }
+
+    #[test]
+    fn resolve_serial_and_telnet_launch_plans_cover_explicit_legacy_and_invalid_configs() {
+        use core_types::{SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits};
+
+        let dir = tempdir().expect("tempdir");
+        let store =
+            VaultStore::open_with_kdf(dir.path().join("vault.redb"), KdfParams::for_testing())
+                .expect("open vault");
+
+        let mut serial_profile =
+            SessionProfile::new("router-uart", ProtocolKind::Serial, "/dev/ttyUSB0");
+        serial_profile.serial = Some(
+            SerialConfig::new("/dev/ttyUSB0")
+                .with_baud_rate(57_600)
+                .with_data_bits(SerialDataBits::Seven)
+                .with_parity(SerialParity::Even)
+                .with_stop_bits(SerialStopBits::Two)
+                .with_flow_control(SerialFlowControl::Hardware),
+        );
+        serial_profile.tab_color = Some(TabColor::DEV_GREEN);
+        store.upsert_session(&serial_profile).expect("save serial");
+
+        let serial_plan =
+            resolve_serial_launch_plan(&store, serial_profile.id).expect("resolve serial");
+        assert_eq!(serial_plan.title, "router-uart");
+        assert_eq!(serial_plan.tab_color, Some(TabColor::DEV_GREEN));
+        assert_eq!(serial_plan.config.port_name, "/dev/ttyUSB0");
+        assert_eq!(serial_plan.config.baud_rate, 57_600);
+        assert_eq!(serial_plan.config.parity, SerialParity::Even);
+
+        // Legacy imported serial profile with empty `serial` falls back to `host`.
+        let mut legacy_serial = SessionProfile::new("", ProtocolKind::Serial, "COM5");
+        legacy_serial.serial = None;
+        store
+            .upsert_session(&legacy_serial)
+            .expect("save legacy serial");
+        let legacy_serial_plan =
+            resolve_serial_launch_plan(&store, legacy_serial.id).expect("resolve legacy serial");
+        assert_eq!(legacy_serial_plan.title, "COM5");
+        assert_eq!(legacy_serial_plan.config.port_name, "COM5");
+        assert_eq!(legacy_serial_plan.config.baud_rate, 115_200);
+
+        // Invalid serial config (0 baud) and wrong protocol checks
+        let mut bad_serial = SessionProfile::new("bad-ser", ProtocolKind::Serial, "COM6");
+        bad_serial.serial = Some(SerialConfig::new("COM6").with_baud_rate(0));
+        store.upsert_session(&bad_serial).expect("save bad serial");
+        assert!(matches!(
+            resolve_serial_launch_plan(&store, bad_serial.id),
+            Err(LaunchError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            resolve_telnet_launch_plan(&store, serial_profile.id),
+            Err(LaunchError::UnsupportedProtocol(ProtocolKind::Serial))
+        ));
+
+        let mut telnet_profile =
+            SessionProfile::new("core-switch", ProtocolKind::Telnet, "10.0.0.5");
+        telnet_profile.telnet = Some(
+            TelnetConfig::new("10.0.0.5")
+                .with_port(2323)
+                .with_term_type("vt100"),
+        );
+        telnet_profile.tab_color = Some(TabColor::STAGING_YELLOW);
+        store.upsert_session(&telnet_profile).expect("save telnet");
+
+        let telnet_plan =
+            resolve_telnet_launch_plan(&store, telnet_profile.id).expect("resolve telnet");
+        assert_eq!(telnet_plan.title, "core-switch");
+        assert_eq!(telnet_plan.tab_color, Some(TabColor::STAGING_YELLOW));
+        assert_eq!(telnet_plan.config.host, "10.0.0.5");
+        assert_eq!(telnet_plan.config.port, 2323);
+        assert_eq!(telnet_plan.config.effective_term_type(), "vt100");
+
+        // Empty telnet host is rejected.
+        let mut bad_telnet = SessionProfile::new("bad-tel", ProtocolKind::Telnet, "");
+        bad_telnet.telnet = None;
+        store.upsert_session(&bad_telnet).expect("save bad telnet");
+        assert!(matches!(
+            resolve_telnet_launch_plan(&store, bad_telnet.id),
+            Err(LaunchError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            resolve_serial_launch_plan(&store, telnet_profile.id),
+            Err(LaunchError::UnsupportedProtocol(ProtocolKind::Telnet))
         ));
     }
 }

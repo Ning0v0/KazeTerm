@@ -5,8 +5,10 @@ pub mod jump;
 pub mod known_hosts;
 pub mod local_pty;
 pub mod metrics;
+pub mod serial;
 pub mod sftp;
 pub mod ssh;
+pub mod telnet;
 
 pub use forward::{PortForwardHandle, PortForwardManager};
 pub use jump::{JumpHopConfig, ProxyJumpChain};
@@ -17,6 +19,9 @@ pub use metrics::{
     DEFAULT_METRICS_POLL_TIMEOUT, METRICS_PROBE_CMD, MetricsCalculator, MetricsHistory,
     MetricsSample, RemoteMetricsConfig, RemoteMetricsMonitor, parse_metrics_probe,
 };
+pub use serial::{
+    SerialPortDescriptor, SerialTransport, list_serial_ports, validate_serial_config,
+};
 pub use sftp::{
     RusshSftpClient, TransferOptions, TransferSummary, download_file_with_progress,
     upload_file_with_progress,
@@ -25,6 +30,11 @@ pub use ssh::{
     HostKeyInfo, HostKeyPolicy, HostKeyVerifier, KeyboardInteractivePrompt,
     KeyboardInteractiveRequest, KeyboardInteractiveResponder, ReconnectPolicy, SshAuthCredentials,
     SshByteStream, SshConfig, SshTransport, StreamFactory,
+};
+pub use telnet::{
+    DEFAULT_TELNET_CONNECT_TIMEOUT, OPT_ECHO, OPT_NAWS, OPT_SGA, OPT_TTYPE, TELNET_DO, TELNET_DONT,
+    TELNET_IAC, TELNET_SB, TELNET_SE, TELNET_WILL, TELNET_WONT, TelnetParseOutput, TelnetParser,
+    TelnetTransport, encode_naws_subnegotiation, escape_telnet_data,
 };
 
 /// Architectural layer in the workspace DAG (see AGENTS.md §3).

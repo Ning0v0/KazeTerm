@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M5 100% Complete (All WindTerm Smart Productivity Features & M5 DoD verified) -> Ready for M6 (`SerialTransport`, `TelnetTransport`, Zmodem/Expect/Recording & 6-Target Packaging)
+* **Current Stage**: M6 In Progress (Task 1 Complete: `SerialTransport` & `TelnetTransport` with Direction A UI wiring -> Next: Zmodem, Expect login automation & asciinema/plain-text session recording)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -53,7 +53,7 @@
 
 ## M6: Protocol Completion, Endurance Stress Testing & 6-Platform Packaging
 
-* [ ] Implement `SerialTransport` (baud rate / parity / flow control settings) and `TelnetTransport` (IAC state machine).
+* [x] Implement `SerialTransport` (baud rate / parity / flow control settings) and `TelnetTransport` (IAC state machine).
 * [ ] Implement Zmodem (`rz`/`sz`) protocol detection and transfer, Expect-style login automation rules, and plain-text / asciinema session recording.
 * [ ] Run full 6-target cross-platform regression tests (including Wayland / X11, macOS Apple Silicon ProMotion 120Hz, and Windows ARM64 DirectWrite IME).
 * [ ] Complete automated release pipelines: Windows MSI (WiX) + Portable ZIP, macOS Universal/split signed & notarized DMG, and Linux AppImage + `.deb` + `.rpm`.
@@ -570,3 +570,22 @@
 * **Status bar (`status_bar.rs`)**: `AC`/`HL` are now surface pills with 6px green/muted state dots instead of bright blocks; CPU sparkline uses 14px height, 3px minimum bars, and Direction A green/amber/red severity colors.
 * **SFTP / Outline / Snippets**: Added 8px panel padding and retained 6px radii/surface tokens for a single-zone look.
 * **Verification**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`156` passed, `0` failed, `1` ignored), `bash scripts/ci/pure-rust-policy.sh`, `cargo build -p desktop`, `check-binary-links.sh`, and `--smoke-check` all exited `0`.
+
+### 2026-12-07 — M6 Task 1: Pure-Rust `SerialTransport` & `TelnetTransport` with UI Wiring
+* **Core types (`crates/core-types/src/session.rs`, `lib.rs`)**:
+  * Added `SerialDataBits` (`Five`/`Six`/`Seven`/`Eight`), `SerialStopBits` (`One`/`Two`), `SerialParity` (`None`/`Odd`/`Even`), `SerialFlowControl` (`None`/`Software`/`Hardware`), `SerialConfig` (default `115200 8N1`, `FlowControl::None`, `summary()`), `TelnetConfig` (default port `23`, `effective_term_type()` defaulting to `"xterm-256color"`), and constants (`DEFAULT_SERIAL_BAUD_RATE`, `COMMON_SERIAL_BAUD_RATES`, `DEFAULT_TELNET_PORT`, `DEFAULT_TELNET_TERM_TYPE`).
+  * Extended `SessionProfile` with backward-compatible `#[serde(default, skip_serializing_if = "Option::is_none")]` `serial` and `telnet` fields plus `effective_serial_config()` / `effective_telnet_config()` fallbacks for legacy/PuTTY/Xshell profiles.
+* **Dependencies & Pure-Rust policy (`Cargo.toml`, `crates/protocol/Cargo.toml`)**:
+  * Added `serialport = { version = "4.10.1", default-features = false }` strictly to `crates/protocol` (explicitly disabling `libudev` on Linux so `x86_64/aarch64-unknown-linux-gnu` pull zero `libudev-sys` / `pkg-config` C dependencies; `crates/ui` has no direct `serialport` dependency).
+* **`SerialTransport` (`crates/protocol/src/serial.rs`, re-exported at `protocol` root)**:
+  * Added `SerialPortDescriptor`, cross-platform `list_serial_ports()`, `validate_serial_config()`, and `SerialTransport` implementing `SessionTransport` + `Drop` (`open_sftp() -> Ok(None)`, `resize() -> Ok(())`, `exec_oneshot() -> Err(TransportError::Unsupported(_))`, idempotent `close()`).
+  * Uses dedicated bounded reader/writer threads (`kazeterm-serial-reader` / `kazeterm-serial-writer`) with a 50ms I/O timeout so `close()` exits cleanly across Windows, macOS, and Linux without hanging.
+* **`TelnetTransport` (`crates/protocol/src/telnet.rs`, re-exported at `protocol` root)**:
+  * Implemented pure-Rust async `TelnetTransport` over `tokio::net::TcpStream` (`connect`, `connect_with_timeout`, `DEFAULT_TELNET_CONNECT_TIMEOUT`) plus streaming `TelnetParser`, `TelnetParseOutput`, `escape_telnet_data`, and `encode_naws_subnegotiation`.
+  * Handles `IAC IAC` (`0xFF`) escaping/unescaping across split TCP reads and inside subnegotiations, negotiates `ECHO` (`1`), `SGA` (`3`), `TTYPE` (`24`), and `NAWS` (`31`, including initial size and dynamic `SessionTransport::resize()` updates), and declines unsupported options (`WONT`/`DONT`) without loops.
+* **UI wiring (`crates/ui/src/workspace/session_launcher.rs`, `session_manager.rs`, `command_palette.rs`, `mod.rs`)**:
+  * Added `SerialLaunchPlan`, `TelnetLaunchPlan`, `resolve_serial_launch_plan()`, `resolve_telnet_launch_plan()`, `protocol_badge()` (`SER`/`TEL`), and `format_session_subtitle()`.
+  * Exposed `Serial` (async `list_serial_ports()` via `spawn_blocking` + port picker/refresh, baud rate input + presets, Data/Stop bits, Parity, Flow Control) and `Telnet` (Host, Port, Terminal Type) in the centered 520px Direction A session modal (`#191F2C` surface, `#232A39` border, `6px` radii, uppercase `#8B93A3` labels, inline validation error banner).
+  * Wired launching both protocols non-blockingly in `WorkspaceView::launch_session` via shared `attach_async_transport` (`spawn_blocking` for Serial open, Tokio `spawn` for Telnet connect).
+* **Verification**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`167` passed, `0` failed, `1` ignored; Telnet loopback test runs outside macOS sandbox), `bash scripts/ci/pure-rust-policy.sh` (`3088` entries across 6 targets, zero `libudev` on Linux x64/ARM64), `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, and `cargo run -p desktop -- --smoke-check` all exited `0`.
+* **Next task**: M6 Task 2 — Implement Zmodem (`rz`/`sz`) protocol detection and transfer, Expect-style login automation rules, and plain-text / asciinema session recording.

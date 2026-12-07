@@ -198,6 +198,8 @@ pub fn parse_xshell_xsh(
         port_forwards,
         forward_agent,
         keepalive_interval_secs,
+        serial: None,
+        telnet: None,
     };
 
     Ok(XshellParseResult {

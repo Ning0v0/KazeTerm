@@ -20,14 +20,17 @@ use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use core_types::{Bytes, ProtocolKind, SessionId, SessionTransport, TabColor};
+use core_types::{
+    Bytes, COMMON_SERIAL_BAUD_RATES, ProtocolKind, SerialDataBits, SerialFlowControl, SerialParity,
+    SerialStopBits, SessionId, SessionTransport, TabColor, TerminalSize,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, Global, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
     Task, Window,
     component::{
-        ActiveTheme as _, Placement, Sizable as _,
+        ActiveTheme as _, Disableable as _, Placement, Sizable as _,
         button::{Button, ButtonVariants as _},
         dock::{DockArea, DockEvent, DockPlacement, DockSkin, InsertTarget, PanelId, PanelStyle},
         input::Input,
@@ -36,7 +39,7 @@ use gpui_kit::{
     },
     div, px,
 };
-use protocol::SshTransport;
+use protocol::{SerialTransport, SessionEventReceiver, SshTransport, TelnetTransport};
 use term_engine::HighlightEngine;
 use vault::VaultStore;
 
@@ -57,7 +60,10 @@ use self::panels::{
 };
 use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::sender_panel::{BroadcastTargetInfo, SendTarget, resolve_broadcast_targets};
-use self::session_launcher::{default_vault_path, resolve_ssh_launch_plan};
+use self::session_launcher::{
+    default_vault_path, resolve_serial_launch_plan, resolve_ssh_launch_plan,
+    resolve_telnet_launch_plan,
+};
 use self::session_manager::{
     AuthKind, SessionEditorView, SessionManagerPanel, VaultIdleLockMonitor, WorkspaceVaultHandle,
 };
@@ -72,10 +78,15 @@ pub use crate::keybindings::{
 };
 use crate::keybindings::{CommandId, KeybindingStore, active_keybindings, bind_workspace_keys};
 use crate::terminal_view::tokio_handle;
-use crate::theme::{AppSettings, AppSettingsStore, RADIUS_MODAL, ThemeId, apply_theme};
+use crate::theme::{
+    AppSettings, AppSettingsStore, RADIUS_INPUT, RADIUS_MODAL, ThemeId, apply_theme,
+};
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+type TransportConnectHandle =
+    tokio::task::JoinHandle<Result<(Arc<dyn SessionTransport>, SessionEventReceiver), String>>;
 
 /// GPUI global providing shared read/write access to the terminal [`HighlightEngine`].
 pub(crate) struct WorkspaceHighlightHandle {
@@ -370,60 +381,144 @@ impl WorkspaceView {
                     Ok::<_, String>((Arc::new(transport) as Arc<dyn SessionTransport>, events))
                 });
 
-                cx.spawn_in(window, async move |_this, cx| match join_handle.await {
-                    Ok(Ok((transport, events))) => {
-                        let mut close_transport: Option<Arc<dyn SessionTransport>> = None;
-                        let _ = cx.update(|window, cx| {
-                            if let Some(panel) = panel_weak.upgrade() {
-                                if panel.read(cx).is_closed() {
-                                    close_transport = Some(transport);
-                                } else {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.attach_connected_session(
-                                            transport, events, window, cx,
-                                        );
-                                    });
-                                }
-                            } else {
-                                close_transport = Some(transport);
-                            }
-                        });
-                        if let Some(transport) = close_transport {
-                            tokio_handle().spawn(async move {
-                                let _ = transport.close().await;
-                            });
-                        }
-                    }
-                    Ok(Err(err_msg)) => {
-                        let _ = cx.update(|_window, cx| {
-                            if let Some(panel) = panel_weak.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    panel.set_connection_error(err_msg, cx);
-                                });
-                            }
-                        });
-                    }
-                    Err(join_err) => {
-                        let _ = cx.update(|_window, cx| {
-                            if let Some(panel) = panel_weak.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    panel.set_connection_error(
-                                        format!("SSH connection task panicked: {join_err}"),
-                                        cx,
-                                    );
-                                });
-                            }
-                        });
-                    }
-                })
-                .detach();
-
+                self.attach_async_transport(panel_weak, join_handle, "SSH", window, cx);
                 Ok(())
             }
-            other => Err(format!(
-                "Protocol {other:?} transport will be added in a future milestone."
-            )),
+            ProtocolKind::Serial => {
+                let plan =
+                    resolve_serial_launch_plan(store, session_id).map_err(|err| err.to_string())?;
+                let status_detail = format!(
+                    "Opening serial port {} ({})...",
+                    plan.config.port_name,
+                    plan.config.summary()
+                );
+                let panel = cx.new(|cx| {
+                    TerminalPanel::connecting(
+                        plan.session_id,
+                        plan.title.clone(),
+                        plan.tab_color,
+                        status_detail,
+                        cx,
+                    )
+                });
+                let panel_weak = panel.downgrade();
+
+                self.dock_area.update(cx, |area, cx| {
+                    area.add_panel_view(
+                        into_dock_panel(panel),
+                        DockPlacement::Center,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+
+                let join_handle = tokio_handle().spawn_blocking(move || {
+                    let (transport, events) =
+                        SerialTransport::open(plan.config).map_err(|err| err.to_string())?;
+                    Ok::<_, String>((Arc::new(transport) as Arc<dyn SessionTransport>, events))
+                });
+
+                self.attach_async_transport(panel_weak, join_handle, "Serial", window, cx);
+                Ok(())
+            }
+            ProtocolKind::Telnet => {
+                let plan =
+                    resolve_telnet_launch_plan(store, session_id).map_err(|err| err.to_string())?;
+                let status_detail = format!(
+                    "Connecting to telnet://{}:{}...",
+                    plan.config.host, plan.config.port
+                );
+                let panel = cx.new(|cx| {
+                    TerminalPanel::connecting(
+                        plan.session_id,
+                        plan.title.clone(),
+                        plan.tab_color,
+                        status_detail,
+                        cx,
+                    )
+                });
+                let panel_weak = panel.downgrade();
+
+                self.dock_area.update(cx, |area, cx| {
+                    area.add_panel_view(
+                        into_dock_panel(panel),
+                        DockPlacement::Center,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+
+                let join_handle = tokio_handle().spawn(async move {
+                    let (transport, events) =
+                        TelnetTransport::connect(plan.config, TerminalSize::default())
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    Ok::<_, String>((Arc::new(transport) as Arc<dyn SessionTransport>, events))
+                });
+
+                self.attach_async_transport(panel_weak, join_handle, "Telnet", window, cx);
+                Ok(())
+            }
         }
+    }
+
+    fn attach_async_transport(
+        &self,
+        panel_weak: gpui_kit::WeakEntity<TerminalPanel>,
+        join_handle: TransportConnectHandle,
+        protocol_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |_this, cx| match join_handle.await {
+            Ok(Ok((transport, events))) => {
+                let mut close_transport: Option<Arc<dyn SessionTransport>> = None;
+                let _ = cx.update(|window, cx| {
+                    if let Some(panel) = panel_weak.upgrade() {
+                        if panel.read(cx).is_closed() {
+                            close_transport = Some(transport);
+                        } else {
+                            panel.update(cx, |panel, cx| {
+                                panel.attach_connected_session(transport, events, window, cx);
+                            });
+                        }
+                    } else {
+                        close_transport = Some(transport);
+                    }
+                });
+                if let Some(transport) = close_transport {
+                    tokio_handle().spawn(async move {
+                        let _ = transport.close().await;
+                    });
+                }
+            }
+            Ok(Err(err_msg)) => {
+                let _ = cx.update(|_window, cx| {
+                    if let Some(panel) = panel_weak.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_connection_error(err_msg, cx);
+                        });
+                    }
+                });
+            }
+            Err(join_err) => {
+                let _ = cx.update(|_window, cx| {
+                    if let Some(panel) = panel_weak.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_connection_error(
+                                format!("{protocol_label} connection task panicked: {join_err}"),
+                                cx,
+                            );
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Split the active center terminal pane horizontally (`Placement::Right`) or vertically (`Placement::Bottom`).
@@ -1101,10 +1196,12 @@ fn render_session_editor_modal(
     let panel_backdrop = panel.clone();
     let panel_save = panel.clone();
 
-    let mut protocol_row = div().flex().flex_row().gap(px(4.0));
+    let mut protocol_row = div().flex().flex_row().flex_wrap().gap(px(4.0));
     for (id, label, protocol) in [
         ("session-proto-ssh", "SSH", ProtocolKind::Ssh),
         ("session-proto-local", "Local PTY", ProtocolKind::LocalPty),
+        ("session-proto-serial", "Serial", ProtocolKind::Serial),
+        ("session-proto-telnet", "Telnet", ProtocolKind::Telnet),
     ] {
         let selected = view.protocol == protocol;
         let panel = panel.clone();
@@ -1114,9 +1211,9 @@ fn render_session_editor_modal(
         } else {
             button.ghost()
         };
-        protocol_row = protocol_row.child(button.label(label).on_click(move |_ev, _w, cx| {
+        protocol_row = protocol_row.child(button.label(label).on_click(move |_ev, window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.set_session_editor_protocol(protocol, cx);
+                panel.set_session_editor_protocol(protocol, window, cx);
             });
         }));
     }
@@ -1246,134 +1343,399 @@ fn render_session_editor_modal(
             "FOLDER",
             Input::new(&view.folder).xsmall(),
             muted,
-        ));
-
-    if view.is_ssh() {
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(editor_field(
-                        "HOST",
-                        Input::new(&view.host).xsmall(),
-                        muted,
-                    )))
-                    .child(div().w(px(96.0)).flex_shrink_0().child(editor_field(
-                        "PORT",
-                        Input::new(&view.port).xsmall(),
-                        muted,
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(editor_field(
-                        "USERNAME",
-                        Input::new(&view.username).xsmall(),
-                        muted,
-                    )))
-                    .child(div().w(px(120.0)).flex_shrink_0().child(editor_field(
-                        "KEEPALIVE (S)",
-                        Input::new(&view.keepalive).xsmall(),
-                        muted,
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().text_xs().text_color(muted).child("PROTOCOL"))
-                    .child(protocol_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().text_xs().text_color(muted).child("AUTH"))
-                    .child(auth_row),
-            );
-
-        if view.is_public_key() {
-            card = card.child(editor_field(
-                "IDENTITY FILE",
-                Input::new(&view.identity_file).xsmall(),
-                muted,
-            ));
-        }
-        if view.auth_kind != AuthKind::Agent {
-            card = card.child(editor_field(
-                "PASSWORD / PASSPHRASE",
-                Input::new(&view.secret).xsmall(),
-                muted,
-            ));
-        }
-
-        card = card.child(
+        ))
+        .child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_xs().text_color(muted).child("PROTOCOL"))
+                .child(protocol_row),
+        );
+
+    match view.protocol {
+        ProtocolKind::Ssh => {
+            card = card
                 .child(
-                    Button::new("session-editor-jump")
-                        .xsmall()
-                        .secondary()
-                        .icon(IconName::Network)
-                        .label(format!("Jump Host: {}", view.jump_label))
-                        .dropdown_menu(move |menu, _window, _cx| {
-                            let none_panel = jump_panel.clone();
-                            let mut menu = menu.item(PopupMenuItem::new("None").on_click(
-                                move |_ev, _w, cx| {
-                                    none_panel.update(cx, |panel, cx| {
-                                        panel.set_session_editor_jump(None, cx);
-                                    });
-                                },
-                            ));
-                            for (hop_id, hop_name) in jump_hosts.clone() {
-                                let hop_panel = jump_panel.clone();
-                                menu = menu.item(PopupMenuItem::new(hop_name).on_click(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(editor_field(
+                            "HOST",
+                            Input::new(&view.host).xsmall(),
+                            muted,
+                        )))
+                        .child(div().w(px(96.0)).flex_shrink_0().child(editor_field(
+                            "PORT",
+                            Input::new(&view.port).xsmall(),
+                            muted,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(editor_field(
+                            "USERNAME",
+                            Input::new(&view.username).xsmall(),
+                            muted,
+                        )))
+                        .child(div().w(px(120.0)).flex_shrink_0().child(editor_field(
+                            "KEEPALIVE (S)",
+                            Input::new(&view.keepalive).xsmall(),
+                            muted,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(div().text_xs().text_color(muted).child("AUTH"))
+                        .child(auth_row),
+                );
+
+            if view.is_public_key() {
+                card = card.child(editor_field(
+                    "IDENTITY FILE",
+                    Input::new(&view.identity_file).xsmall(),
+                    muted,
+                ));
+            }
+            if view.auth_kind != AuthKind::Agent {
+                card = card.child(editor_field(
+                    "PASSWORD / PASSPHRASE",
+                    Input::new(&view.secret).xsmall(),
+                    muted,
+                ));
+            }
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("session-editor-jump")
+                            .xsmall()
+                            .secondary()
+                            .icon(IconName::Network)
+                            .label(format!("Jump Host: {}", view.jump_label))
+                            .dropdown_menu(move |menu, _window, _cx| {
+                                let none_panel = jump_panel.clone();
+                                let mut menu = menu.item(PopupMenuItem::new("None").on_click(
                                     move |_ev, _w, cx| {
-                                        hop_panel.update(cx, |panel, cx| {
-                                            panel.set_session_editor_jump(Some(hop_id), cx);
+                                        none_panel.update(cx, |panel, cx| {
+                                            panel.set_session_editor_jump(None, cx);
                                         });
                                     },
                                 ));
-                            }
-                            menu
-                        }),
-                )
-                .child(
-                    Switch::new("session-editor-forward-agent")
-                        .checked(view.forward_agent)
-                        .label("Forward Agent")
-                        .on_click(move |checked, _w, cx| {
-                            forward_panel.update(cx, |panel, cx| {
-                                panel.set_session_editor_forward_agent(*checked, cx);
-                            });
-                        }),
-                ),
-        );
-    } else {
-        card = card
-            .child(editor_field(
+                                for (hop_id, hop_name) in jump_hosts.clone() {
+                                    let hop_panel = jump_panel.clone();
+                                    menu = menu.item(PopupMenuItem::new(hop_name).on_click(
+                                        move |_ev, _w, cx| {
+                                            hop_panel.update(cx, |panel, cx| {
+                                                panel.set_session_editor_jump(Some(hop_id), cx);
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    )
+                    .child(
+                        Switch::new("session-editor-forward-agent")
+                            .checked(view.forward_agent)
+                            .label("Forward Agent")
+                            .on_click(move |checked, _w, cx| {
+                                forward_panel.update(cx, |panel, cx| {
+                                    panel.set_session_editor_forward_agent(*checked, cx);
+                                });
+                            }),
+                    ),
+            );
+        }
+        ProtocolKind::LocalPty => {
+            card = card.child(editor_field(
                 "SHELL / COMMAND",
                 Input::new(&view.host).xsmall(),
                 muted,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().text_xs().text_color(muted).child("PROTOCOL"))
-                    .child(protocol_row),
-            );
+            ));
+        }
+        ProtocolKind::Serial => {
+            let ports = view.serial_ports.clone();
+            let ports_loading = view.serial_ports_loading;
+            let port_menu_panel = panel.clone();
+            let port_refresh_panel = panel.clone();
+            let baud_menu_panel = panel.clone();
+            let ports_label = if ports_loading {
+                "Scanning...".to_owned()
+            } else if ports.is_empty() {
+                "Ports (0)".to_owned()
+            } else {
+                format!("Ports ({})", ports.len())
+            };
+
+            let mut data_bits_row = div().flex().flex_row().gap(px(4.0));
+            for (idx, bits) in SerialDataBits::ALL.into_iter().enumerate() {
+                let selected = view.serial_data_bits == bits;
+                let panel = panel.clone();
+                let mut button = Button::new(("serial-databits", idx)).xsmall();
+                button = if selected {
+                    button.secondary()
+                } else {
+                    button.ghost()
+                };
+                data_bits_row =
+                    data_bits_row.child(button.label(bits.label()).on_click(move |_ev, _w, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_session_editor_serial_data_bits(bits, cx);
+                        });
+                    }));
+            }
+
+            let mut stop_bits_row = div().flex().flex_row().gap(px(4.0));
+            for (idx, stop) in SerialStopBits::ALL.into_iter().enumerate() {
+                let selected = view.serial_stop_bits == stop;
+                let panel = panel.clone();
+                let mut button = Button::new(("serial-stopbits", idx)).xsmall();
+                button = if selected {
+                    button.secondary()
+                } else {
+                    button.ghost()
+                };
+                stop_bits_row =
+                    stop_bits_row.child(button.label(stop.label()).on_click(move |_ev, _w, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_session_editor_serial_stop_bits(stop, cx);
+                        });
+                    }));
+            }
+
+            let mut parity_row = div().flex().flex_row().gap(px(4.0));
+            for (idx, parity) in SerialParity::ALL.into_iter().enumerate() {
+                let selected = view.serial_parity == parity;
+                let panel = panel.clone();
+                let mut button = Button::new(("serial-parity", idx)).xsmall();
+                button = if selected {
+                    button.secondary()
+                } else {
+                    button.ghost()
+                };
+                parity_row =
+                    parity_row.child(button.label(parity.label()).on_click(move |_ev, _w, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_session_editor_serial_parity(parity, cx);
+                        });
+                    }));
+            }
+
+            let mut flow_row = div().flex().flex_row().gap(px(4.0));
+            for (idx, flow) in SerialFlowControl::ALL.into_iter().enumerate() {
+                let selected = view.serial_flow_control == flow;
+                let panel = panel.clone();
+                let mut button = Button::new(("serial-flow", idx)).xsmall();
+                button = if selected {
+                    button.secondary()
+                } else {
+                    button.ghost()
+                };
+                flow_row =
+                    flow_row.child(button.label(flow.label()).on_click(move |_ev, _w, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_session_editor_serial_flow_control(flow, cx);
+                        });
+                    }));
+            }
+
+            card = card
+                .child(editor_field(
+                    "SERIAL PORT",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&view.host).xsmall()),
+                        )
+                        .child(
+                            Button::new("serial-port-picker")
+                                .xsmall()
+                                .secondary()
+                                .label(ports_label)
+                                .dropdown_menu(move |menu, _window, _cx| {
+                                    if ports_loading {
+                                        return menu.item(
+                                            PopupMenuItem::new("Scanning serial ports...")
+                                                .disabled(true),
+                                        );
+                                    }
+                                    if ports.is_empty() {
+                                        return menu.item(
+                                            PopupMenuItem::new("No serial ports detected")
+                                                .disabled(true),
+                                        );
+                                    }
+                                    let mut menu = menu;
+                                    for desc in ports.clone() {
+                                        let pick_panel = port_menu_panel.clone();
+                                        let port_name = desc.port_name.clone();
+                                        let label = desc.display_label();
+                                        menu = menu.item(PopupMenuItem::new(label).on_click(
+                                            move |_ev, window, cx| {
+                                                let chosen = port_name.clone();
+                                                pick_panel.update(cx, |panel, cx| {
+                                                    panel.set_session_editor_serial_port(
+                                                        chosen, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        )
+                        .child(
+                            Button::new("serial-port-refresh")
+                                .xsmall()
+                                .ghost()
+                                .disabled(ports_loading)
+                                .icon(IconName::RefreshCw)
+                                .tooltip("Refresh serial ports")
+                                .on_click(move |_ev, _w, cx| {
+                                    port_refresh_panel.update(cx, |panel, cx| {
+                                        panel.refresh_serial_ports(cx);
+                                    });
+                                }),
+                        ),
+                    muted,
+                ))
+                .child(editor_field(
+                    "BAUD RATE",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&view.serial_baud_rate).xsmall()),
+                        )
+                        .child(
+                            Button::new("serial-baud-presets")
+                                .xsmall()
+                                .secondary()
+                                .label("Presets")
+                                .dropdown_menu(move |menu, _window, _cx| {
+                                    let mut menu = menu;
+                                    for &baud in COMMON_SERIAL_BAUD_RATES {
+                                        let pick_panel = baud_menu_panel.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(baud.to_string()).on_click(
+                                                move |_ev, window, cx| {
+                                                    pick_panel.update(cx, |panel, cx| {
+                                                        panel.set_session_editor_serial_baud_rate(
+                                                            baud, window, cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                    muted,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(div().text_xs().text_color(muted).child("DATA BITS"))
+                                .child(data_bits_row),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(div().text_xs().text_color(muted).child("STOP BITS"))
+                                .child(stop_bits_row),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(div().text_xs().text_color(muted).child("PARITY"))
+                                .child(parity_row),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(div().text_xs().text_color(muted).child("FLOW CONTROL"))
+                                .child(flow_row),
+                        ),
+                );
+
+            if let Some(err) = &view.serial_ports_error {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warning_foreground)
+                        .child(format!("Port scan unavailable: {err}")),
+                );
+            }
+        }
+        ProtocolKind::Telnet => {
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(editor_field(
+                            "HOST",
+                            Input::new(&view.host).xsmall(),
+                            muted,
+                        )))
+                        .child(div().w(px(96.0)).flex_shrink_0().child(editor_field(
+                            "PORT",
+                            Input::new(&view.port).xsmall(),
+                            muted,
+                        ))),
+                )
+                .child(editor_field(
+                    "TERMINAL TYPE",
+                    Input::new(&view.telnet_term_type).xsmall(),
+                    muted,
+                ));
+        }
     }
 
     card = card
@@ -1385,40 +1747,59 @@ fn render_session_editor_modal(
                 .gap(px(4.0))
                 .child(div().text_xs().text_color(muted).child("TAB COLOR"))
                 .child(color_row),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.0))
-                .pt(px(4.0))
-                .child(
-                    Button::new("session-editor-cancel")
-                        .small()
-                        .ghost()
-                        .label("Cancel")
-                        .on_click({
-                            let panel = panel_close.clone();
-                            move |_ev, window, cx| {
-                                panel.update(cx, |panel, cx| {
-                                    panel.close_session_editor_modal(window, cx);
-                                });
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("session-editor-save")
-                        .small()
-                        .primary()
-                        .label("Save Session")
-                        .on_click(move |_ev, window, cx| {
-                            panel_save.update(cx, |panel, cx| {
-                                panel.save_session_editor_modal(window, cx);
-                            });
-                        }),
-                ),
         );
+
+    if let Some(err) = &view.error {
+        card = card.child(
+            div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(RADIUS_INPUT))
+                .border_1()
+                .border_color(theme.danger)
+                .bg(Hsla {
+                    a: 0.12,
+                    ..theme.danger
+                })
+                .text_xs()
+                .text_color(theme.danger)
+                .child(err.clone()),
+        );
+    }
+
+    card = card.child(
+        div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.0))
+            .pt(px(4.0))
+            .child(
+                Button::new("session-editor-cancel")
+                    .small()
+                    .ghost()
+                    .label("Cancel")
+                    .on_click({
+                        let panel = panel_close.clone();
+                        move |_ev, window, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.close_session_editor_modal(window, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(
+                Button::new("session-editor-save")
+                    .small()
+                    .primary()
+                    .label("Save Session")
+                    .on_click(move |_ev, window, cx| {
+                        panel_save.update(cx, |panel, cx| {
+                            panel.save_session_editor_modal(window, cx);
+                        });
+                    }),
+            ),
+    );
 
     div()
         .id("session-editor-backdrop")

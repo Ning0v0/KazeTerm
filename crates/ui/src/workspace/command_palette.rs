@@ -250,8 +250,8 @@ pub fn build_session_entries(sessions: &[SessionProfile]) -> Vec<PaletteEntry> {
             let proto = match profile.protocol {
                 ProtocolKind::Ssh => "SSH",
                 ProtocolKind::LocalPty => "LOCAL",
-                ProtocolKind::Serial => "SERIAL",
-                ProtocolKind::Telnet => "TELNET",
+                ProtocolKind::Serial => "SER",
+                ProtocolKind::Telnet => "TEL",
             };
             let folder = if profile.folder.is_empty() {
                 String::new()
@@ -260,7 +260,23 @@ pub fn build_session_entries(sessions: &[SessionProfile]) -> Vec<PaletteEntry> {
             };
             let target = match profile.protocol {
                 ProtocolKind::LocalPty => "Local PTY".to_owned(),
-                _ => {
+                ProtocolKind::Serial => {
+                    let cfg = profile.effective_serial_config();
+                    if cfg.port_name.trim().is_empty() {
+                        cfg.summary()
+                    } else {
+                        format!("{} · {}", cfg.port_name, cfg.summary())
+                    }
+                }
+                ProtocolKind::Telnet => {
+                    let cfg = profile.effective_telnet_config();
+                    if cfg.port != core_types::DEFAULT_TELNET_PORT {
+                        format!("{}:{}", cfg.host, cfg.port)
+                    } else {
+                        cfg.host
+                    }
+                }
+                ProtocolKind::Ssh => {
                     let user = profile
                         .username
                         .as_deref()
@@ -1164,6 +1180,8 @@ mod tests {
             port_forwards: Vec::new(),
             forward_agent: false,
             keepalive_interval_secs: Some(15),
+            serial: None,
+            telnet: None,
         };
         entries.extend(build_session_entries(&[prod_session]));
 
