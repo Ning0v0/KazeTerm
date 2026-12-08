@@ -11,7 +11,7 @@ pub use autocomplete::{
     parse_completion_context,
 };
 pub use dictionary::{BUILTIN_COMMANDS, CommandCategory, CommandDictionary, CommandSpec, FlagSpec};
-pub use expect::{ExpectAction, ExpectEngine, ExpectError};
+pub use expect::{ExpectAction, ExpectEngine, ExpectError, MAX_EXPECT_BUFFER_BYTES};
 pub use history::{
     DEFAULT_MAX_HISTORY_ENTRIES, HISTORY_EXPORT_VERSION, HistoryConfig, HistoryEntry, HistoryError,
     HistoryRecordRequest, HistoryResult, HistoryStore, default_history_path,

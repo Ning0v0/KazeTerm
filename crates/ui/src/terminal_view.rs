@@ -57,9 +57,9 @@ fn record_terminal_vault_activity(cx: &App) {
 
 const FRAME_PACING_INTERVAL: Duration = Duration::from_millis(8);
 /// Direction A terminal canvas inner padding (12px).
-const TERMINAL_PADDING: f32 = 12.0;
-const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
-const GLYPH_CACHE_GEN_CAP: usize = MAX_GLYPH_CACHE_ENTRIES / 2;
+pub const TERMINAL_PADDING: f32 = 12.0;
+pub const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+pub const GLYPH_CACHE_GEN_CAP: usize = MAX_GLYPH_CACHE_ENTRIES / 2;
 
 pub(crate) fn tokio_handle() -> tokio::runtime::Handle {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -384,7 +384,7 @@ struct GlyphKey {
 
 /// Format a base cell character plus any trailing zero-width combining codepoints
 /// (combining diacritics, variation selectors, or Emoji ZWJ sequences) for shaping.
-fn format_cell_cluster(ch: char, zerowidth: Option<&[char]>) -> String {
+pub fn format_cell_cluster(ch: char, zerowidth: Option<&[char]>) -> String {
     match zerowidth {
         None | Some([]) => {
             let mut s = String::with_capacity(ch.len_utf8());
@@ -404,14 +404,14 @@ fn format_cell_cluster(ch: char, zerowidth: Option<&[char]>) -> String {
 
 /// Bounded two-generation LRU cache (`hot` + `cold`, total `<= 2 * half_cap`) avoiding full-cache flush cliffs.
 #[derive(Debug, Clone)]
-struct BoundedGlyphMap<K, V> {
+pub struct BoundedGlyphMap<K, V> {
     half_cap: usize,
     hot: HashMap<K, V>,
     cold: HashMap<K, V>,
 }
 
 impl<K: Eq + Hash, V> BoundedGlyphMap<K, V> {
-    fn new(half_cap: usize) -> Self {
+    pub fn new(half_cap: usize) -> Self {
         let cap = half_cap.max(1);
         Self {
             half_cap: cap,
@@ -420,17 +420,20 @@ impl<K: Eq + Hash, V> BoundedGlyphMap<K, V> {
         }
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.hot.len() + self.cold.len()
     }
 
-    fn clear(&mut self) {
+    pub fn is_empty(&self) -> bool {
+        self.hot.is_empty() && self.cold.is_empty()
+    }
+
+    pub fn clear(&mut self) {
         self.hot.clear();
         self.cold.clear();
     }
 
-    fn get(&mut self, key: &K) -> Option<&V>
+    pub fn get(&mut self, key: &K) -> Option<&V>
     where
         K: Clone,
     {
@@ -445,7 +448,7 @@ impl<K: Eq + Hash, V> BoundedGlyphMap<K, V> {
         self.hot.get(key)
     }
 
-    fn insert(&mut self, key: K, val: V) {
+    pub fn insert(&mut self, key: K, val: V) {
         self.cold.remove(&key);
         if !self.hot.contains_key(&key) && self.hot.len() >= self.half_cap {
             self.cold = std::mem::take(&mut self.hot);
@@ -546,11 +549,11 @@ impl GlyphCache {
     }
 }
 
-fn utf16_len(s: &str) -> usize {
+pub fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-fn utf16_offset_to_byte(s: &str, utf16_offset: usize) -> usize {
+pub fn utf16_offset_to_byte(s: &str, utf16_offset: usize) -> usize {
     let mut acc = 0usize;
     for (byte_idx, ch) in s.char_indices() {
         if acc >= utf16_offset {
@@ -561,7 +564,7 @@ fn utf16_offset_to_byte(s: &str, utf16_offset: usize) -> usize {
     s.len()
 }
 
-fn utf16_range_to_utf8(s: &str, range_utf16: Range<usize>) -> (Range<usize>, Range<usize>) {
+pub fn utf16_range_to_utf8(s: &str, range_utf16: Range<usize>) -> (Range<usize>, Range<usize>) {
     let total = utf16_len(s);
     let start_16 = range_utf16.start.min(total);
     let end_16 = range_utf16.end.clamp(start_16, total);
@@ -572,25 +575,29 @@ fn utf16_range_to_utf8(s: &str, range_utf16: Range<usize>) -> (Range<usize>, Ran
 
 /// Pure-Rust IME preedit/marked composition buffer for [`TerminalView`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct ImeState {
+pub struct ImeState {
     marked_text: Option<String>,
     marked_selected_utf16: Option<Range<usize>>,
 }
 
 impl ImeState {
-    fn is_composing(&self) -> bool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_composing(&self) -> bool {
         self.marked_text.as_deref().is_some_and(|s| !s.is_empty())
     }
 
-    fn marked_text(&self) -> Option<&str> {
+    pub fn marked_text(&self) -> Option<&str> {
         self.marked_text.as_deref().filter(|s| !s.is_empty())
     }
 
-    fn marked_range_utf16(&self) -> Option<Range<usize>> {
+    pub fn marked_range_utf16(&self) -> Option<Range<usize>> {
         self.marked_text().map(|s| 0..utf16_len(s))
     }
 
-    fn selected_range_utf16(&self) -> UTF16Selection {
+    pub fn selected_range_utf16(&self) -> UTF16Selection {
         match self.marked_text() {
             Some(text) => {
                 let total = utf16_len(text);
@@ -611,13 +618,13 @@ impl ImeState {
         }
     }
 
-    fn text_for_range_utf16(&self, range: Range<usize>) -> Option<(Range<usize>, String)> {
+    pub fn text_for_range_utf16(&self, range: Range<usize>) -> Option<(Range<usize>, String)> {
         let text = self.marked_text()?;
         let (adj_16, byte_range) = utf16_range_to_utf8(text, range);
         Some((adj_16, text[byte_range].to_owned()))
     }
 
-    fn set_marked(&mut self, new_text: &str, new_selected_range: Option<Range<usize>>) {
+    pub fn set_marked(&mut self, new_text: &str, new_selected_range: Option<Range<usize>>) {
         if new_text.is_empty() {
             self.unmark();
             return;
@@ -629,20 +636,48 @@ impl ImeState {
             .or(Some(total..total));
     }
 
-    fn unmark(&mut self) {
+    pub fn unmark(&mut self) {
         self.marked_text = None;
         self.marked_selected_utf16 = None;
     }
 
-    fn commit(&mut self, text: &str) -> String {
+    pub fn commit(&mut self, text: &str) -> String {
         self.unmark();
         text.to_owned()
     }
 }
 
+/// Return `true` when autocomplete popup/queries must be suppressed (IME preedit, alt-screen, etc.).
+pub fn should_suppress_autocomplete(
+    autocomplete_enabled: bool,
+    is_alt_screen: bool,
+    ime: &ImeState,
+    prompt: &PromptInputTracker,
+) -> bool {
+    !autocomplete_enabled
+        || is_alt_screen
+        || ime.is_composing()
+        || prompt.is_suppressed()
+        || prompt.buffer().is_empty()
+        || prompt.buffer().starts_with(char::is_whitespace)
+}
+
+/// Compute effective inline ghost text, suppressed whenever the OS IME is actively composing.
+pub fn effective_autocomplete_ghost_text(
+    ime: &ImeState,
+    popup: &AutocompletePopupState,
+    prompt: &PromptInputTracker,
+) -> Option<String> {
+    if ime.is_composing() {
+        None
+    } else {
+        popup.ghost_text(prompt.buffer(), prompt.cursor_byte())
+    }
+}
+
 /// Return `true` when `ks` is an unmodified printable keystroke that should flow through
 /// the OS IME / `EntityInputHandler` rather than being sent raw from `handle_key_down`.
-fn is_direct_text_keystroke(ks: &Keystroke) -> bool {
+pub fn is_direct_text_keystroke(ks: &Keystroke) -> bool {
     let mods = ks.modifiers;
     if mods.control || mods.alt || mods.platform || mods.function {
         return false;
@@ -675,7 +710,7 @@ fn is_direct_text_keystroke(ks: &Keystroke) -> bool {
 }
 
 /// Map a window-space pointer position against the padded inner terminal canvas bounds.
-fn cell_from_viewport_position(
+pub fn cell_from_viewport_position(
     position: Point<Pixels>,
     bounds: Bounds<Pixels>,
     cell_w: Pixels,
@@ -699,7 +734,7 @@ fn cell_from_viewport_position(
 }
 
 /// Compute grid dimensions from the padded inner canvas bounds.
-fn grid_size_from_bounds(bounds: Bounds<Pixels>, cell_w: Pixels, cell_h: Pixels) -> (u16, u16) {
+pub fn grid_size_from_bounds(bounds: Bounds<Pixels>, cell_w: Pixels, cell_h: Pixels) -> (u16, u16) {
     let cw = f32::from(cell_w).max(1.0);
     let ch = f32::from(cell_h).max(1.0);
     (
@@ -1028,13 +1063,12 @@ impl TerminalView {
             return;
         };
         let buf = self.prompt_tracker.buffer();
-        if !intel.state.autocomplete_enabled()
-            || snap.is_alt_screen()
-            || self.ime.is_composing()
-            || self.prompt_tracker.is_suppressed()
-            || buf.is_empty()
-            || buf.starts_with(char::is_whitespace)
-        {
+        if should_suppress_autocomplete(
+            intel.state.autocomplete_enabled(),
+            snap.is_alt_screen(),
+            &self.ime,
+            &self.prompt_tracker,
+        ) {
             self.autocomplete.clear();
             return;
         }
@@ -1488,14 +1522,8 @@ impl Render for TerminalView {
         let last_cursor = Rc::clone(&self.last_cursor);
         let last_size = Rc::clone(&self.last_size);
         let resize_recorder = Arc::clone(&self.recorder);
-        let ghost_text = if ime_composing {
-            None
-        } else {
-            self.autocomplete.ghost_text(
-                self.prompt_tracker.buffer(),
-                self.prompt_tracker.cursor_byte(),
-            )
-        };
+        let ghost_text =
+            effective_autocomplete_ghost_text(&self.ime, &self.autocomplete, &self.prompt_tracker);
 
         let cur_snap_pos = self.last_cursor.get();
         if self.focus_handle.is_focused(window) {

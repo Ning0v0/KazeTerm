@@ -351,6 +351,9 @@ impl TelnetTransport {
             let mut read_error = None;
 
             loop {
+                if reader_closed.load(Ordering::Acquire) {
+                    break;
+                }
                 tokio::select! {
                     _ = reader_shutdown.notified() => break,
                     read_res = read_half.read(&mut buf) => {

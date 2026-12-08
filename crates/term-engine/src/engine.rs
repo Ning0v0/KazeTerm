@@ -614,13 +614,18 @@ impl TerminalEngine {
             let cursor_visible_flag =
                 mode.contains(TermMode::SHOW_CURSOR) && cursor_shape != CursorShape::Hidden;
 
-            let (visual_rows, has_active_folds) = build_visual_rows(
-                &command_blocks,
-                history_size,
-                rows,
-                cursor_point.line.0,
-                alt_screen,
-            );
+            let has_folded_candidate = !alt_screen && command_blocks.iter().any(|b| b.folded);
+            let (visual_rows, has_active_folds) = if has_folded_candidate {
+                build_visual_rows(
+                    &command_blocks,
+                    history_size,
+                    rows,
+                    cursor_point.line.0,
+                    alt_screen,
+                )
+            } else {
+                (Vec::new(), false)
+            };
 
             let mut lines = vec![vec![SnapshotCell::default(); cols]; rows];
             let mut row_lines = Vec::with_capacity(rows);

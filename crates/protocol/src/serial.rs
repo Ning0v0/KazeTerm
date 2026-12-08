@@ -178,6 +178,15 @@ impl SerialTransport {
         Self::spawn_io_loops(reader, port)
     }
 
+    /// Wrap an arbitrary host `Read`/`Write` pair (for tests or virtual serial pipes).
+    pub fn from_io<R, W>(reader: R, writer: W) -> TransportResult<(Self, SessionEventReceiver)>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self::spawn_io_loops(reader, writer)
+    }
+
     fn spawn_io_loops<R, W>(
         mut reader: R,
         mut writer: W,

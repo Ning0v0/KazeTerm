@@ -8,7 +8,8 @@ use term_engine::AnsiStripper;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-const MAX_EXPECT_BUFFER_BYTES: usize = 4096;
+/// Maximum rolling ANSI-stripped prompt buffer retained by [`ExpectEngine`].
+pub const MAX_EXPECT_BUFFER_BYTES: usize = 4096;
 
 /// Errors raised while compiling [`ExpectRule`] patterns.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -157,6 +158,11 @@ impl ExpectEngine {
         self.rules
             .iter()
             .any(|rule| rule.enabled && (!rule.once || !rule.fired))
+    }
+
+    /// Current length in bytes of the bounded ANSI-stripped rolling prompt buffer.
+    pub fn buffer_len(&self) -> usize {
+        self.buffer.len()
     }
 
     /// Feed raw terminal output bytes, returning any triggered [`ExpectAction`] payloads in rule order.
