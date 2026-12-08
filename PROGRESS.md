@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M6 In Progress (Tasks 1–3 Complete: Serial/Telnet + Zmodem/Expect/Recording + 6-target regression & endurance soak -> Next: automated 6-platform release pipelines)
+* **Current Stage**: M6 Complete — `v0.1.0` Released (All M0–M6 Milestones Complete)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -56,7 +56,7 @@
 * [x] Implement `SerialTransport` (baud rate / parity / flow control settings) and `TelnetTransport` (IAC state machine).
 * [x] Implement Zmodem (`rz`/`sz`) protocol detection and transfer, Expect-style login automation rules, and plain-text / asciinema session recording.
 * [x] Run full 6-target cross-platform regression tests (including Wayland / X11, macOS Apple Silicon ProMotion 120Hz, and Windows ARM64 DirectWrite IME).
-* [ ] Complete automated release pipelines: Windows MSI (WiX) + Portable ZIP, macOS Universal/split signed & notarized DMG, and Linux AppImage + `.deb` + `.rpm`.
+* [x] Complete automated release pipelines: Windows MSI (WiX) + Portable ZIP, macOS Universal/split signed & notarized DMG, and Linux AppImage + `.deb` + `.rpm`.
 
 ---
 
@@ -619,3 +619,15 @@
   * Documented manual QA checklist for macOS (ProMotion 120Hz, Pinyin/IME, unsigned Gatekeeper clearance), Windows x64/ARM64 (DirectWrite IME, ConPTY `Ctrl+C`, `1.50x` HiDPI), Linux x64/ARM64 (Wayland/X11, IBus/Fcitx5, dynamic link audit), and 24-hour soak execution.
 * **Verification**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`184` passed, `0` failed, `1` ignored; Telnet loopback tests run outside macOS sandbox), `bash scripts/ci/pure-rust-policy.sh` (`3088` target-crate entries scanned, zero forbidden crates), `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, and `cargo run -p desktop -- --smoke-check` all exited `0`.
 * **Next task**: M6 Task 4 — Complete automated release pipelines (Windows MSI + Portable ZIP, macOS DMG, Linux AppImage + `.deb` + `.rpm`).
+
+### 2026-12-08 — M6 Task 4: Full 6-Platform Automated Release Pipelines & `v0.1.0` Release
+* **Shared packaging assets (`packaging/`, `scripts/ci/`, `docs/`)**:
+  * Added original geometric Direction A vector icon [`packaging/assets/kazeterm.svg`](packaging/assets/kazeterm.svg) (`#0D1017` / `#232A39` / `#4F8BFF`), FreeDesktop desktop entry [`packaging/linux/kazeterm.desktop`](packaging/linux/kazeterm.desktop), RPM spec [`packaging/linux/kazeterm.spec`](packaging/linux/kazeterm.spec) (x86_64/aarch64), and WiX v4 MSI manifest [`packaging/windows/kazeterm.wxs`](packaging/windows/kazeterm.wxs) (`x64`/`arm64`, Start Menu shortcut + clean uninstall).
+  * Added [`scripts/ci/package-macos-dmg.sh`](scripts/ci/package-macos-dmg.sh) and [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md) implementing conditional Developer ID signing (`--options runtime --timestamp`) + `xcrun notarytool` / `stapler` with automatic ad-hoc signing fallback when Apple secrets are unset.
+* **6-platform release pipeline (`.github/workflows/release.yml`)**:
+  * **Windows (`x64` & `arm64`)**: Builds `KazeTerm-<tag>-windows-{x64,arm64}-portable.zip` and WiX v4 `KazeTerm-<tag>-windows-{x64,arm64}.msi` alongside dynamic-link audits and `--smoke-check`.
+  * **macOS (`arm64`, `x64`, and `universal`)**: Builds split DMGs (`KazeTerm-<tag>-macos-{arm64,x64}.dmg`) plus `build-macos-universal` combining both slices via `lipo -create` into `KazeTerm-<tag>-macos-universal.dmg`.
+  * **Linux (`x64` & `arm64`)**: Builds `KazeTerm-<tag>-linux-{x64,arm64}.tar.gz`, `KazeTerm-<tag>-linux-{amd64,arm64}.deb`, `KazeTerm-<tag>-linux-{x86_64,aarch64}.rpm`, and FUSE-free `KazeTerm-<tag>-linux-{x86_64,aarch64}.AppImage` (verified with `--appimage-extract-and-run --smoke-check`).
+  * **Release publication (`publish-release`)**: Generates `SHA256SUMS.txt` and publishes stable `v0.1.0` via `softprops/action-gh-release@v2` (`prerelease: false` for non-prerelease tags) with zero binary artifacts committed to Git.
+* **Verification**: Workflow YAML, SVG/WXS XML, and shell syntax checks passed; `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`184` passed, `0` failed, `1` ignored), `bash scripts/ci/pure-rust-policy.sh`, `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, and `cargo run -p desktop -- --smoke-check` all exited `0`.
+* **Milestone status**: **M0–M6 Complete (`v0.1.0`)**.

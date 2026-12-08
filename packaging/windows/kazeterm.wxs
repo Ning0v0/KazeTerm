@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="KazeTerm"
+    Manufacturer="KazeTerm Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="8D6F7A42-5E19-4C8B-A31D-6F9C2B4E801A"
+    Scope="perMachine"
+    InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of KazeTerm is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Ning0v0/KazeTerm" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Ning0v0/KazeTerm/issues" />
+    <Property Id="ARPNOREPAIR" Value="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="KazeTerm" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="KazeTerm" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="KazeTerm" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B3A1D604-9F22-4C7A-8B9E-1D4C7F8E2A51">
+        <File Id="KazeTermExe" Name="kazeterm.exe" Source="$(var.BinaryPath)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="ApplicationShortcut" Guid="C7E2B819-4A10-4D3E-91F5-3A8C6E4D1B72">
+        <Shortcut
+          Id="ApplicationStartMenuShortcut"
+          Name="KazeTerm"
+          Description="Pure-Rust GPU-accelerated terminal and SSH/SFTP manager"
+          Target="[#KazeTermExe]"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\KazeTerm"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=KazeTerm
+GenericName=Terminal Emulator
+Comment=Pure-Rust GPU-accelerated terminal and SSH/SFTP manager
+Exec=kazeterm
+Icon=kazeterm
+Terminal=false
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;ssh;sftp;serial;telnet;zmodem;
+StartupNotify=true
+StartupWMClass=kazeterm

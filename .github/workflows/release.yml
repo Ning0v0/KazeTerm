@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0-beta.1)"
+        description: "Release tag to build and publish (e.g. v0.1.0)"
         required: true
         type: string
 
@@ -35,11 +35,13 @@ jobs:
             run_tests: true
             binary: kazeterm.exe
             package: windows-x64
+            wix_arch: x64
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             run_tests: true
             binary: kazeterm.exe
             package: windows-arm64
+            wix_arch: arm64
           - target: x86_64-apple-darwin
             os: macos-26
             run_tests: false
@@ -55,11 +57,15 @@ jobs:
             run_tests: true
             binary: kazeterm
             package: linux-x64
+            deb_arch: amd64
+            rpm_arch: x86_64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             run_tests: true
             binary: kazeterm
             package: linux-arm64
+            deb_arch: arm64
+            rpm_arch: aarch64
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -77,12 +83,14 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Install Linux system dependencies
+      - name: Install Linux system & packaging dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            file \
+            rpm \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libxcb1-dev \
@@ -124,88 +132,253 @@ jobs:
 
       - name: Package macOS .app and DMG
         if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
-          set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          app="KazeTerm.app"
-          rm -rf "$app" dmg-root
-          mkdir -p "$app/Contents/MacOS"
-          cp "target/${{ matrix.target }}/release/kazeterm" "$app/Contents/MacOS/kazeterm"
-          chmod +x "$app/Contents/MacOS/kazeterm"
-          cat > "$app/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleIdentifier</key>
-            <string>com.kazeterm.desktop</string>
-            <key>CFBundleName</key>
-            <string>KazeTerm</string>
-            <key>CFBundleDisplayName</key>
-            <string>KazeTerm</string>
-            <key>CFBundleExecutable</key>
-            <string>kazeterm</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>${version}</string>
-            <key>CFBundleVersion</key>
-            <string>${version}</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-            <key>LSMinimumSystemVersion</key>
-            <string>11.0</string>
-            <key>NSPrincipalClass</key>
-            <string>NSApplication</string>
-          </dict>
-          </plist>
-          PLIST
-          printf 'APPL????' > "$app/Contents/PkgInfo"
-          codesign --force --deep --sign - "$app"
-          mkdir -p dmg-root
-          cp -R "$app" dmg-root/
-          ln -s /Applications dmg-root/Applications
-          hdiutil create \
-            -volname "KazeTerm ${RELEASE_TAG}" \
-            -srcfolder dmg-root \
-            -ov -format UDZO \
+          bash scripts/ci/package-macos-dmg.sh \
+            "target/${{ matrix.target }}/release/kazeterm" \
+            "$RELEASE_TAG" \
             "KazeTerm-${RELEASE_TAG}-${{ matrix.package }}.dmg"
 
-      - name: Package Windows zip
+      - name: Upload raw macOS binary for Universal bundle
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-binary-${{ matrix.package }}
+          path: target/${{ matrix.target }}/release/kazeterm
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Package Windows Portable ZIP & MSI (WiX v4)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path package | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/kazeterm.exe" "package/kazeterm.exe"
-          Compress-Archive -Path "package/kazeterm.exe" `
-            -DestinationPath "KazeTerm-${{ env.RELEASE_TAG }}-${{ matrix.package }}.zip" -Force
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          if (Test-Path $dotnetTools) {
+            $env:PATH = "$dotnetTools;$env:PATH"
+          }
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 4.0.6
+            $env:PATH = "$dotnetTools;$env:PATH"
+          }
+          wix --version
 
-      - name: Package Linux tar.gz
+          $bin = "target/${{ matrix.target }}/release/kazeterm.exe"
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item $bin "package/kazeterm.exe" -Force
+          $zipName = "KazeTerm-$($env:RELEASE_TAG)-${{ matrix.package }}-portable.zip"
+          Compress-Archive -Path "package/kazeterm.exe" -DestinationPath $zipName -Force
+
+          $rawVer = ($env:RELEASE_TAG -replace '^v', '') -replace '-.*$', ''
+          if ([string]::IsNullOrWhiteSpace($rawVer)) {
+            $rawVer = "0.1.0"
+          }
+          $msiName = "KazeTerm-$($env:RELEASE_TAG)-${{ matrix.package }}.msi"
+          wix build `
+            -arch "${{ matrix.wix_arch }}" `
+            -pdbtype none `
+            -d "Version=$rawVer" `
+            -d "BinaryPath=$bin" `
+            -o $msiName `
+            packaging/windows/kazeterm.wxs
+
+          Get-Item $zipName, $msiName | Format-Table Name, Length
+
+      - name: Package Linux tar.gz, .deb, .rpm, and AppImage
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
+          bin="target/${{ matrix.target }}/release/kazeterm"
+          raw_ver="${RELEASE_TAG#v}"
+          deb_ver="${raw_ver}"
+          rpm_ver="${raw_ver//-/\~}"
+
+          # 1. Tarball
           rm -rf package
           mkdir -p package
-          cp "target/${{ matrix.target }}/release/kazeterm" package/kazeterm
+          cp "$bin" package/kazeterm
           chmod +x package/kazeterm
-          tar -czf "KazeTerm-${RELEASE_TAG}-${{ matrix.package }}.tar.gz" -C package kazeterm
+          tar_name="KazeTerm-${RELEASE_TAG}-${{ matrix.package }}.tar.gz"
+          tar -czf "$tar_name" -C package kazeterm
 
-      - name: Upload release package
+          # 2. Debian (.deb)
+          rm -rf deb-root
+          mkdir -p deb-root/DEBIAN \
+            deb-root/usr/bin \
+            deb-root/usr/share/applications \
+            deb-root/usr/share/icons/hicolor/scalable/apps
+          install -m755 "$bin" deb-root/usr/bin/kazeterm
+          install -m644 packaging/linux/kazeterm.desktop deb-root/usr/share/applications/kazeterm.desktop
+          install -m644 packaging/assets/kazeterm.svg deb-root/usr/share/icons/hicolor/scalable/apps/kazeterm.svg
+          cat > deb-root/DEBIAN/control <<CONTROL
+          Package: kazeterm
+          Version: ${deb_ver}
+          Section: utils
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Maintainer: KazeTerm Contributors <dev@kazeterm.dev>
+          Depends: libc6, libasound2t64 | libasound2, libvulkan1, libfontconfig1, libfreetype6, libxkbcommon0
+          Homepage: https://github.com/Ning0v0/KazeTerm
+          Description: Pure-Rust GPU-accelerated terminal and SSH/SFTP manager
+           Built natively with GPUI (zero WebView, zero C/C++ crypto/SSH dependencies).
+          CONTROL
+          deb_name="KazeTerm-${RELEASE_TAG}-linux-${{ matrix.deb_arch }}.deb"
+          dpkg-deb --build --root-owner-group deb-root "$deb_name"
+          dpkg-deb --info "$deb_name"
+
+          # 3. RPM (.rpm)
+          rm -rf rpmbuild rpm-out
+          mkdir -p rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} rpm-out
+          rpmbuild -bb \
+            --target "${{ matrix.rpm_arch }}" \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "_rpmdir $PWD/rpm-out" \
+            --define "pkg_version ${rpm_ver}" \
+            --define "pkg_arch ${{ matrix.rpm_arch }}" \
+            --define "bin_path $PWD/${bin}" \
+            --define "desktop_path $PWD/packaging/linux/kazeterm.desktop" \
+            --define "icon_path $PWD/packaging/assets/kazeterm.svg" \
+            packaging/linux/kazeterm.spec
+          built_rpm="$(find rpm-out -name '*.rpm' | head -n 1)"
+          if [ -z "$built_rpm" ]; then
+            echo "::error::rpmbuild produced no .rpm package"
+            exit 1
+          fi
+          rpm_name="KazeTerm-${RELEASE_TAG}-linux-${{ matrix.rpm_arch }}.rpm"
+          cp "$built_rpm" "$rpm_name"
+          rpm -qip "$rpm_name"
+
+          # 4. AppImage (FUSE-free extraction build)
+          rm -rf AppDir appimagetool.AppImage
+          mkdir -p AppDir/usr/bin \
+            AppDir/usr/share/applications \
+            AppDir/usr/share/icons/hicolor/scalable/apps
+          install -m755 "$bin" AppDir/usr/bin/kazeterm
+          install -m644 packaging/linux/kazeterm.desktop AppDir/usr/share/applications/kazeterm.desktop
+          install -m644 packaging/assets/kazeterm.svg AppDir/usr/share/icons/hicolor/scalable/apps/kazeterm.svg
+          install -m644 packaging/linux/kazeterm.desktop AppDir/kazeterm.desktop
+          install -m644 packaging/assets/kazeterm.svg AppDir/kazeterm.svg
+          install -m644 packaging/assets/kazeterm.svg AppDir/.DirIcon
+          cat > AppDir/AppRun <<'APPRUN'
+          #!/usr/bin/env sh
+          set -eu
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          exec "${HERE}/usr/bin/kazeterm" "$@"
+          APPRUN
+          chmod +x AppDir/AppRun
+
+          curl --retry 3 --retry-delay 3 -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.rpm_arch }}.AppImage" \
+            -o appimagetool.AppImage
+          chmod +x appimagetool.AppImage
+          appimage_name="KazeTerm-${RELEASE_TAG}-linux-${{ matrix.rpm_arch }}.AppImage"
+          ARCH="${{ matrix.rpm_arch }}" ./appimagetool.AppImage --appimage-extract-and-run AppDir "$appimage_name"
+          chmod +x "$appimage_name"
+          "./$appimage_name" --appimage-extract-and-run --smoke-check
+
+          ls -lh "$tar_name" "$deb_name" "$rpm_name" "$appimage_name"
+
+      - name: Upload Windows release packages
+        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: KazeTerm-${{ env.RELEASE_TAG }}-${{ matrix.package }}
-          path: KazeTerm-${{ env.RELEASE_TAG }}-${{ matrix.package }}.*
+          name: release-pkg-${{ matrix.package }}
+          path: |
+            KazeTerm-${{ env.RELEASE_TAG }}-${{ matrix.package }}-portable.zip
+            KazeTerm-${{ env.RELEASE_TAG }}-${{ matrix.package }}.msi
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload macOS release package
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-pkg-${{ matrix.package }}
+          path: KazeTerm-${{ env.RELEASE_TAG }}-${{ matrix.package }}.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Linux release packages
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-pkg-${{ matrix.package }}
+          path: |
+            KazeTerm-${{ env.RELEASE_TAG }}-${{ matrix.package }}.tar.gz
+            KazeTerm-${{ env.RELEASE_TAG }}-linux-${{ matrix.deb_arch }}.deb
+            KazeTerm-${{ env.RELEASE_TAG }}-linux-${{ matrix.rpm_arch }}.rpm
+            KazeTerm-${{ env.RELEASE_TAG }}-linux-${{ matrix.rpm_arch }}.AppImage
+          if-no-files-found: error
+          retention-days: 30
+
+  build-macos-universal:
+    name: Build macOS Universal DMG
+    needs: [build-release]
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Download split macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: raw-binary-macos-arm64
+          path: raw-arm64
+
+      - name: Download Intel macOS binary
+        uses: actions/download-artifact@v4
+        with:
+          name: raw-binary-macos-x64
+          path: raw-x64
+
+      - name: Combine Universal binary with lipo and verify
+        run: |
+          set -euo pipefail
+          chmod +x raw-arm64/kazeterm raw-x64/kazeterm
+          lipo -create raw-arm64/kazeterm raw-x64/kazeterm -output kazeterm-universal
+          chmod +x kazeterm-universal
+          lipo -info kazeterm-universal
+          bash scripts/ci/check-binary-links.sh kazeterm-universal aarch64-apple-darwin
+          ./kazeterm-universal --smoke-check
+
+      - name: Package Universal DMG
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          bash scripts/ci/package-macos-dmg.sh \
+            kazeterm-universal \
+            "$RELEASE_TAG" \
+            "KazeTerm-${RELEASE_TAG}-macos-universal.dmg"
+
+      - name: Upload Universal macOS DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-pkg-macos-universal
+          path: KazeTerm-${{ env.RELEASE_TAG }}-macos-universal.dmg
           if-no-files-found: error
           retention-days: 30
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-release]
+    needs: [build-release, build-macos-universal]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all release packages
         uses: actions/download-artifact@v4
         with:
+          pattern: release-pkg-*
           path: dist
           merge-multiple: true
 
@@ -213,11 +386,12 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum KazeTerm-* > SHA256SUMS.txt
+          ls -lh KazeTerm-*
+          sha256sum KazeTerm-* | LC_ALL=C sort > SHA256SUMS.txt
           echo "Generated checksums:"
           cat SHA256SUMS.txt
 
-      - name: Publish pre-release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
@@ -227,31 +401,32 @@ jobs:
           files: |
             dist/*
           body: |
-            ## KazeTerm ${{ env.RELEASE_TAG }} — M5 Beta
+            ## KazeTerm ${{ env.RELEASE_TAG }}
 
-            Pre-release of the pure-Rust KazeTerm terminal and SSH/SFTP manager.
-            All UI is natively GPU-rendered with GPUI; no WebView and no C/C++ business dependencies.
+            100% pure-Rust, GPU-accelerated cross-platform terminal and SSH/SFTP/Serial/Telnet workspace manager powered by GPUI (zero WebView, zero C/C++ crypto or SSH dependencies).
 
-            ### Milestones completed
-            - **M0** — Workspace DAG, pure-Rust policy, 6-target CI matrix, performance budgets.
-            - **M1** — `redb` + Argon2id + AES-GCM encrypted vault, session tree CRUD, OpenSSH/PuTTY/Xshell import.
-            - **M2** — Pure-Rust SSH/SFTP, local PTY, ProxyJump, port forwarding, TOFU `known_hosts`, remote metrics.
-            - **M3** — GPUI 5-zone dock workspace, tabs, command palette, themes, keybindings, layout reset.
-            - **M4** — SFTP explorer, OSC 7 auto-follow, transfer queue, remote edit with upload-on-save.
-            - **M5** — OSC 133 history outline + output folding, autocomplete/history, snippets, multi-line broadcast Sender, regex keyword highlighting.
+            ### Highlights (M0–M6)
+            - **Core & Security**: `redb` + Argon2id + AES-GCM encrypted Vault (with `Zeroize` secret hygiene & idle auto-lock), TOFU `known_hosts`, and OpenSSH / PuTTY / Xshell session importers.
+            - **Protocols**: Native PTY (`portable-pty`), pure-Rust `russh` SSH2 (password, Ed25519/RSA/ECDSA, Agent forwarding, 2FA keyboard-interactive, ProxyJump, L/R/SOCKS5 port forwarding, auto-reconnect), Serial, Telnet (IAC + NAWS + TTYPE), and Zmodem (`rz`/`sz`) transfers.
+            - **Workspace & Productivity**: GPUI 5-zone IDE dock layout (`Dark` / `Light` / `Dracula` / `OneDark` Direction A), multiplexed `russh-sftp` explorer + Transfer Queue + live edit upload-on-save, OSC 7 CWD follow + prompt fallback, OSC 133 History Outline + output folding, Expect login automation, plain-text / Asciinema v2 `.cast` recording, autocomplete/snippets, remote metrics sparklines, broadcast Sender, and Regex keyword highlighting.
 
-            ### Installers
-            - macOS (Apple Silicon): `KazeTerm-${{ env.RELEASE_TAG }}-macos-arm64.dmg`
-            - macOS (Intel): `KazeTerm-${{ env.RELEASE_TAG }}-macos-x64.dmg`
-            - Windows (x64): `KazeTerm-${{ env.RELEASE_TAG }}-windows-x64.zip`
-            - Windows (ARM64): `KazeTerm-${{ env.RELEASE_TAG }}-windows-arm64.zip`
-            - Linux (x64): `KazeTerm-${{ env.RELEASE_TAG }}-linux-x64.tar.gz`
-            - Linux (ARM64): `KazeTerm-${{ env.RELEASE_TAG }}-linux-arm64.tar.gz`
+            ### Installers & Archives
+            | Platform | Files |
+            | :--- | :--- |
+            | **macOS (Universal / Apple Silicon / Intel)** | `KazeTerm-${{ env.RELEASE_TAG }}-macos-universal.dmg`, `KazeTerm-${{ env.RELEASE_TAG }}-macos-arm64.dmg`, `KazeTerm-${{ env.RELEASE_TAG }}-macos-x64.dmg` |
+            | **Windows x64** | `KazeTerm-${{ env.RELEASE_TAG }}-windows-x64.msi`, `KazeTerm-${{ env.RELEASE_TAG }}-windows-x64-portable.zip` |
+            | **Windows ARM64** | `KazeTerm-${{ env.RELEASE_TAG }}-windows-arm64.msi`, `KazeTerm-${{ env.RELEASE_TAG }}-windows-arm64-portable.zip` |
+            | **Linux x64** | `KazeTerm-${{ env.RELEASE_TAG }}-linux-x86_64.AppImage`, `KazeTerm-${{ env.RELEASE_TAG }}-linux-amd64.deb`, `KazeTerm-${{ env.RELEASE_TAG }}-linux-x86_64.rpm`, `KazeTerm-${{ env.RELEASE_TAG }}-linux-x64.tar.gz` |
+            | **Linux ARM64** | `KazeTerm-${{ env.RELEASE_TAG }}-linux-aarch64.AppImage`, `KazeTerm-${{ env.RELEASE_TAG }}-linux-arm64.deb`, `KazeTerm-${{ env.RELEASE_TAG }}-linux-aarch64.rpm`, `KazeTerm-${{ env.RELEASE_TAG }}-linux-arm64.tar.gz` |
 
-            Verify downloads with `SHA256SUMS.txt`.
+            Verify any download against `SHA256SUMS.txt`:
 
-            ### macOS unsigned-app tip
-            The macOS builds are ad-hoc signed only. If Gatekeeper blocks the app after dragging it to `/Applications`, run:
+            ```bash
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            ```
+
+            ### macOS ad-hoc open note
+            Unless signed with Developer ID secrets (`docs/RELEASE_SIGNING.md`), macOS builds are ad-hoc signed. If Gatekeeper blocks `KazeTerm.app` after dragging it to `/Applications`, clear quarantine once with:
 
             ```bash
             xattr -dr com.apple.quarantine /Applications/KazeTerm.app
