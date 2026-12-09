@@ -7,14 +7,16 @@ use core_types::{
     ConnectionState, ExpectRule, RecordingFormat, RecordingStatus, RemoteMetrics, SessionId,
     SessionTransport, TabColor, ZmodemProgress, new_session_id,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window,
     component::{
-        ActiveTheme as _,
+        ActiveTheme as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
         dock::{
-            BasePanel, BasePanelView, Panel, PanelBuildContext, PanelEvent, PanelInfo, PanelState,
-            TitleStyle, panel_handle, register_panel,
+            BasePanel, BasePanelView, Panel, PanelEvent, PanelInfo, PanelState, TitleStyle,
+            panel_handle, register_panel,
         },
     },
     div, px,
@@ -25,6 +27,7 @@ use term_engine::{SessionRecorder, TerminalConfig, TerminalEngine};
 
 use crate::terminal_palette::rgb_bytes;
 use crate::terminal_view::{SessionStateHook, TerminalView};
+use crate::theme::{RADIUS_INPUT, RADIUS_MODAL};
 use crate::workspace::layout::{
     PANEL_OUTLINE, PANEL_QUICK_BAR, PANEL_SENDER, PANEL_SESSIONS, PANEL_SFTP, PANEL_TERMINAL,
     PANEL_TRANSFERS,
@@ -41,12 +44,41 @@ use crate::workspace::transfer_queue::TransferQueuePanel;
 /// and [`TabColor::DEV_GREEN`].
 pub const TAB_COLOR_BLUE: TabColor = TabColor::rgb(0x61, 0xAF, 0xEF);
 
+/// Kind of session backing a persisted [`TerminalPanel`] inside `layout.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RestoredSessionKind {
+    #[default]
+    Local,
+    SavedSession {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+    },
+}
+
+/// Target used when retrying or connecting an existing [`TerminalPanel`] tab in-place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryTarget {
+    SavedSession(SessionId),
+    LocalPty,
+}
+
+/// Workspace-handled user actions emitted from [`TerminalPanel`] cards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalPanelEvent {
+    RetryRequested,
+    EditSessionRequested(SessionId),
+}
+
 /// Persisted state payload for a [`TerminalPanel`] inside `layout.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPanelPayload {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_color: Option<TabColor>,
+    #[serde(default)]
+    pub session_kind: RestoredSessionKind,
 }
 
 /// Cycle through the built-in tab group colors (`Default -> Prod -> Staging -> Dev -> Blue -> Default`).
@@ -77,17 +109,40 @@ pub fn tab_color_to_hsla(color: TabColor) -> Hsla {
     rgb_bytes(color.r, color.g, color.b)
 }
 
-/// Build a serialized [`PanelState`] for a terminal tab.
+/// Build a serialized [`PanelState`] for a local terminal tab.
 pub fn build_terminal_panel_state(title: &str, tab_color: Option<TabColor>) -> PanelState {
+    build_terminal_panel_state_with_kind(title, tab_color, RestoredSessionKind::Local)
+}
+
+/// Build a serialized [`PanelState`] for a terminal tab with explicit [`RestoredSessionKind`].
+pub fn build_terminal_panel_state_with_kind(
+    title: &str,
+    tab_color: Option<TabColor>,
+    session_kind: RestoredSessionKind,
+) -> PanelState {
     let payload = TerminalPanelPayload {
         title: title.to_owned(),
         tab_color,
+        session_kind,
     };
     PanelState {
         panel_name: PANEL_TERMINAL.to_owned(),
         children: Vec::new(),
         info: PanelInfo::panel(serde_json::to_value(payload).unwrap_or(serde_json::Value::Null)),
     }
+}
+
+/// Filter stale legacy remote tab titles when restoring a [`RestoredSessionKind::Local`] tab.
+pub fn normalize_restored_local_title(title: Option<String>) -> Option<String> {
+    title.and_then(|raw| {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !trimmed.is_empty() && (lower.starts_with("local shell") || lower == "local pty") {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        }
+    })
 }
 
 /// Parse persisted terminal title & tab color from [`PanelInfo`], defaulting missing fields cleanly.
@@ -108,6 +163,10 @@ fn next_default_terminal_title() -> String {
 enum TerminalPanelContent {
     Connecting(SharedString),
     Live(Entity<TerminalView>),
+    Disconnected {
+        subtitle: Option<SharedString>,
+        note: SharedString,
+    },
     Error(SharedString),
 }
 
@@ -116,6 +175,8 @@ pub struct TerminalPanel {
     session_id: SessionId,
     title: SharedString,
     tab_color: Option<TabColor>,
+    session_kind: RestoredSessionKind,
+    retry_target: Option<RetryTarget>,
     is_active: bool,
     closed: bool,
     focus_handle: FocusHandle,
@@ -185,12 +246,28 @@ impl TerminalPanel {
             session_id,
             title: SharedString::from(resolved_title),
             tab_color,
+            session_kind: RestoredSessionKind::Local,
+            retry_target: Some(RetryTarget::LocalPty),
             is_active: false,
             closed: false,
             focus_handle: cx.focus_handle(),
             content,
             metrics_monitor: None,
         }
+    }
+
+    /// Tag this panel as originating from a saved Vault session for layout persistence and retry.
+    pub fn with_saved_session_metadata(
+        mut self,
+        session_id: SessionId,
+        subtitle: Option<String>,
+    ) -> Self {
+        self.session_kind = RestoredSessionKind::SavedSession {
+            session_id,
+            subtitle,
+        };
+        self.retry_target = Some(RetryTarget::SavedSession(session_id));
+        self
     }
 
     /// Construct a [`TerminalPanel`] already backed by an established transport and event stream.
@@ -220,6 +297,8 @@ impl TerminalPanel {
             session_id,
             title: SharedString::from(resolved_title),
             tab_color,
+            session_kind: RestoredSessionKind::Local,
+            retry_target: None,
             is_active: false,
             closed: false,
             focus_handle: cx.focus_handle(),
@@ -236,6 +315,18 @@ impl TerminalPanel {
         status_detail: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::connecting_saved_session(session_id, title, tab_color, None, status_detail, cx)
+    }
+
+    /// Construct a [`TerminalPanel`] in connecting state for a saved session with persistence metadata.
+    pub fn connecting_saved_session(
+        session_id: SessionId,
+        title: String,
+        tab_color: Option<TabColor>,
+        subtitle: Option<String>,
+        status_detail: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let resolved_title = if title.trim().is_empty() {
             "Connecting...".to_owned()
         } else {
@@ -245,12 +336,170 @@ impl TerminalPanel {
             session_id,
             title: SharedString::from(resolved_title),
             tab_color,
+            session_kind: RestoredSessionKind::SavedSession {
+                session_id,
+                subtitle,
+            },
+            retry_target: Some(RetryTarget::SavedSession(session_id)),
             is_active: false,
             closed: false,
             focus_handle: cx.focus_handle(),
             content: TerminalPanelContent::Connecting(status_detail.into()),
             metrics_monitor: None,
         }
+    }
+
+    /// Construct a restored saved-session tab in a non-spawning disconnected state.
+    pub fn disconnected_saved_session(
+        session_id: SessionId,
+        title: String,
+        tab_color: Option<TabColor>,
+        subtitle: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let resolved_title = if title.trim().is_empty() {
+            "Saved Session".to_owned()
+        } else {
+            title
+        };
+        let subtitle_shared = subtitle
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| SharedString::from(s.to_owned()));
+        Self {
+            session_id,
+            title: SharedString::from(resolved_title),
+            tab_color,
+            session_kind: RestoredSessionKind::SavedSession {
+                session_id,
+                subtitle,
+            },
+            retry_target: Some(RetryTarget::SavedSession(session_id)),
+            is_active: false,
+            closed: false,
+            focus_handle: cx.focus_handle(),
+            content: TerminalPanelContent::Disconnected {
+                subtitle: subtitle_shared,
+                note: SharedString::from("Session disconnected after restart"),
+            },
+            metrics_monitor: None,
+        }
+    }
+
+    /// Transition an existing panel in-place back into `Connecting` state for retry/reconnect.
+    pub fn set_connecting(
+        &mut self,
+        title: Option<String>,
+        tab_color: Option<Option<TabColor>>,
+        subtitle: Option<Option<String>>,
+        status_detail: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.metrics_monitor.take() {
+            prev.stop();
+        }
+        if let TerminalPanelContent::Live(view) = &self.content {
+            view.read(cx).close_transport();
+        }
+        if let Some(new_title) = title.filter(|t| !t.trim().is_empty()) {
+            self.title = SharedString::from(new_title);
+        }
+        if let Some(new_color) = tab_color {
+            self.tab_color = new_color;
+        }
+        if let Some(new_subtitle) = subtitle
+            && let RestoredSessionKind::SavedSession { subtitle: sub, .. } = &mut self.session_kind
+        {
+            *sub = new_subtitle;
+        }
+        self.content = TerminalPanelContent::Connecting(status_detail.into());
+        if self.is_active
+            && let Some(handle) = cx.try_global::<WorkspaceSftpHandle>()
+        {
+            handle
+                .ctx
+                .set_connecting_session(self.session_id, self.title.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Update the status note shown on a disconnected tab (e.g. when Vault must be unlocked first).
+    pub fn set_disconnected_note(&mut self, note: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if let TerminalPanelContent::Disconnected { note: current, .. } = &mut self.content {
+            *current = note.into();
+            cx.notify();
+        }
+    }
+
+    /// Spawn a local PTY directly inside this existing tab (used for retrying local or LocalPty sessions).
+    pub fn attach_local_pty(
+        &mut self,
+        title: Option<String>,
+        tab_color: Option<Option<TabColor>>,
+        expect_rules: Vec<ExpectRule>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.metrics_monitor.take() {
+            prev.stop();
+        }
+        if let TerminalPanelContent::Live(view) = &self.content {
+            view.read(cx).close_transport();
+        }
+        if let Some(new_title) = title.filter(|t| !t.trim().is_empty()) {
+            self.title = SharedString::from(new_title);
+        }
+        if let Some(new_color) = tab_color {
+            self.tab_color = new_color;
+        }
+
+        let panel_title = self.title.to_string();
+        let engine = Arc::new(TerminalEngine::new(TerminalConfig::default()));
+        match LocalPtyTransport::spawn(LocalPtyConfig::default()) {
+            Ok((pty, events)) => {
+                let transport: Arc<dyn SessionTransport> = Arc::new(pty);
+                let view = cx.new(|cx| {
+                    TerminalView::new_with_options(
+                        Arc::clone(&engine),
+                        Arc::clone(&transport),
+                        events,
+                        None,
+                        expect_rules,
+                        cx,
+                    )
+                    .with_session_label(panel_title)
+                });
+                let fh = view.read(cx).focus_handle().clone();
+                self.content = TerminalPanelContent::Live(view);
+                if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+                    handle.ctx.set_session_engine(self.session_id, engine);
+                }
+                if self.is_active {
+                    window.focus(&fh, cx);
+                    if let Some(handle) = cx.try_global::<WorkspaceSftpHandle>() {
+                        handle.ctx.set_active_session(
+                            self.session_id,
+                            self.title.to_string(),
+                            transport,
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                self.content = TerminalPanelContent::Error(SharedString::from(format!(
+                    "Failed to launch local shell: {err}"
+                )));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn retry_target(&self) -> Option<&RetryTarget> {
+        self.retry_target.as_ref()
+    }
+
+    pub fn session_kind(&self) -> &RestoredSessionKind {
+        &self.session_kind
     }
 
     /// Attach a connected transport to a pending connecting panel and focus the terminal if active.
@@ -376,14 +625,18 @@ impl TerminalPanel {
     pub fn grid_size(&self, cx: &App) -> Option<(usize, usize)> {
         match &self.content {
             TerminalPanelContent::Live(view) => Some(view.read(cx).grid_size()),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
     pub fn terminal_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         match &self.content {
             TerminalPanelContent::Live(view) => Some(view.read(cx).focus_handle().clone()),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
@@ -391,7 +644,9 @@ impl TerminalPanel {
     pub fn transport(&self, cx: &App) -> Option<Arc<dyn SessionTransport>> {
         match &self.content {
             TerminalPanelContent::Live(view) => Some(view.read(cx).transport()),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
@@ -399,7 +654,9 @@ impl TerminalPanel {
     pub fn engine(&self, cx: &App) -> Option<Arc<TerminalEngine>> {
         match &self.content {
             TerminalPanelContent::Live(view) => Some(Arc::clone(view.read(cx).engine())),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
@@ -407,7 +664,9 @@ impl TerminalPanel {
     pub fn working_dir(&self, cx: &App) -> Option<String> {
         match &self.content {
             TerminalPanelContent::Live(view) => view.read(cx).working_dir(),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
@@ -418,30 +677,36 @@ impl TerminalPanel {
     ) -> Option<Arc<SessionRecorder>> {
         match &self.content {
             TerminalPanelContent::Live(view) => view.read(cx).set_recorder(next),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
     pub fn recording_format(&self, cx: &App) -> Option<RecordingFormat> {
         match &self.content {
             TerminalPanelContent::Live(view) => view.read(cx).recording_format(),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
     pub fn recording_status(&self, cx: &App) -> RecordingStatus {
         match &self.content {
             TerminalPanelContent::Live(view) => view.read(cx).recording_status(),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => {
-                RecordingStatus::Idle
-            }
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => RecordingStatus::Idle,
         }
     }
 
     pub fn zmodem_progress(&self, cx: &App) -> Option<ZmodemProgress> {
         match &self.content {
             TerminalPanelContent::Live(view) => view.read(cx).zmodem_progress(),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => None,
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => None,
         }
     }
 
@@ -466,6 +731,9 @@ impl TerminalPanel {
             TerminalPanelContent::Connecting(_) => {
                 Err("Terminal session is still connecting.".to_owned())
             }
+            TerminalPanelContent::Disconnected { .. } => {
+                Err("Terminal session is disconnected. Click Connect to reconnect.".to_owned())
+            }
             TerminalPanelContent::Error(err) => Err(format!("Terminal unavailable: {err}")),
         }
     }
@@ -486,14 +754,15 @@ impl TerminalPanel {
 }
 
 impl EventEmitter<PanelEvent> for TerminalPanel {}
+impl EventEmitter<TerminalPanelEvent> for TerminalPanel {}
 
 impl Focusable for TerminalPanel {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.content {
             TerminalPanelContent::Live(view) => view.read(cx).focus_handle().clone(),
-            TerminalPanelContent::Connecting(_) | TerminalPanelContent::Error(_) => {
-                self.focus_handle.clone()
-            }
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => self.focus_handle.clone(),
         }
     }
 }
@@ -536,7 +805,7 @@ impl BasePanel for TerminalPanel {
                             .set_connecting_session(self.session_id, self.title.to_string());
                     }
                 }
-                TerminalPanelContent::Error(_) => {}
+                TerminalPanelContent::Disconnected { .. } | TerminalPanelContent::Error(_) => {}
             }
         }
         cx.notify();
@@ -559,7 +828,11 @@ impl BasePanel for TerminalPanel {
     }
 
     fn dump(&self, _cx: &App) -> PanelState {
-        build_terminal_panel_state(self.title.as_ref(), self.tab_color)
+        build_terminal_panel_state_with_kind(
+            self.title.as_ref(),
+            self.tab_color,
+            self.session_kind.clone(),
+        )
     }
 }
 
@@ -639,45 +912,209 @@ impl Render for TerminalPanel {
                             .child(detail.clone()),
                     )
             }
-            TerminalPanelContent::Error(message) => {
+            TerminalPanelContent::Disconnected { subtitle, note } => {
                 let theme = cx.theme();
-                div()
-                    .size_full()
+                let mut actions = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pt(px(4.0))
+                    .child(
+                        Button::new("terminal-connect-btn")
+                            .small()
+                            .primary()
+                            .icon(IconName::Play)
+                            .label("Connect")
+                            .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                cx.emit(TerminalPanelEvent::RetryRequested);
+                            })),
+                    );
+                if let Some(RetryTarget::SavedSession(sid)) = self.retry_target {
+                    actions = actions.child(
+                        Button::new("terminal-disconnected-edit-btn")
+                            .small()
+                            .secondary()
+                            .icon(IconName::Pencil)
+                            .label("Edit Session")
+                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                cx.emit(TerminalPanelEvent::EditSessionRequested(sid));
+                            })),
+                    );
+                }
+
+                let mut card = div()
+                    .max_w(px(440.0))
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .p(px(16.0))
+                    .gap(px(10.0))
+                    .p(px(20.0))
+                    .rounded(px(RADIUS_MODAL))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(theme.danger)
-                            .child(format!("Connection failed: {}", self.title)),
-                    )
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Icon::new(IconName::Unplug)
+                                    .size(px(16.0))
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(self.title.clone()),
+                            ),
+                    );
+                if let Some(sub) = subtitle {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(sub.clone()),
+                    );
+                }
+                card = card
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
+                            .child(note.clone()),
+                    )
+                    .child(actions);
+
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .child(card)
+            }
+            TerminalPanelContent::Error(message) => {
+                let theme = cx.theme();
+                let mut actions = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pt(px(4.0));
+                if self.retry_target.is_some() {
+                    actions = actions.child(
+                        Button::new("terminal-retry-btn")
+                            .small()
+                            .primary()
+                            .icon(IconName::RotateCw)
+                            .label("Retry")
+                            .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                cx.emit(TerminalPanelEvent::RetryRequested);
+                            })),
+                    );
+                }
+                if let Some(RetryTarget::SavedSession(sid)) = self.retry_target {
+                    actions = actions.child(
+                        Button::new("terminal-error-edit-btn")
+                            .small()
+                            .secondary()
+                            .icon(IconName::Pencil)
+                            .label("Edit Session")
+                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                cx.emit(TerminalPanelEvent::EditSessionRequested(sid));
+                            })),
+                    );
+                }
+
+                let card = div()
+                    .max_w(px(460.0))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(20.0))
+                    .rounded(px(RADIUS_MODAL))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Icon::new(IconName::CircleAlert)
+                                    .size(px(16.0))
+                                    .text_color(theme.danger),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.danger)
+                                    .child(format!("Connection failed: {}", self.title)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(RADIUS_INPUT))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .whitespace_normal()
                             .child(message.clone()),
                     )
+                    .child(actions);
+
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .child(card)
             }
         }
-    }
-}
-
-fn persisted_terminal_payload(ctx: &PanelBuildContext<'_>) -> (Option<String>, Option<TabColor>) {
-    match parse_terminal_panel_payload(ctx.info()) {
-        Some(payload) => (Some(payload.title), payload.tab_color),
-        None => (None, None),
     }
 }
 
 /// Register all 7 workspace panels in `gpui-component`'s global [`gpui_kit::component::dock::PanelRegistry`].
 pub fn register_workspace_panels(cx: &mut App) {
     register_panel(cx, PANEL_TERMINAL, |ctx, _window, cx| {
-        let (title, tab_color) = persisted_terminal_payload(&ctx);
-        panel_handle(cx.new(|cx| TerminalPanel::spawn_local_with_color(title, tab_color, cx)))
+        let payload = parse_terminal_panel_payload(ctx.info());
+        panel_handle(cx.new(|cx| match payload {
+            Some(TerminalPanelPayload {
+                title,
+                tab_color,
+                session_kind:
+                    RestoredSessionKind::SavedSession {
+                        session_id,
+                        subtitle,
+                    },
+            }) => TerminalPanel::disconnected_saved_session(
+                session_id, title, tab_color, subtitle, cx,
+            ),
+            Some(TerminalPanelPayload {
+                title,
+                tab_color,
+                session_kind: RestoredSessionKind::Local,
+            }) => TerminalPanel::spawn_local_with_color(
+                normalize_restored_local_title(Some(title)),
+                tab_color,
+                cx,
+            ),
+            None => TerminalPanel::spawn_local_with_color(None, None, cx),
+        }))
     });
     register_panel(cx, PANEL_SESSIONS, |_ctx, window, cx| {
         panel_handle(cx.new(|cx| SessionManagerPanel::new(window, cx)))
@@ -737,5 +1174,63 @@ mod tests {
         assert_eq!(c3, Some(TabColor::DEV_GREEN));
         assert_eq!(c4, Some(TAB_COLOR_BLUE));
         assert_eq!(c5, None);
+    }
+
+    #[test]
+    fn terminal_panel_payload_supports_saved_session_and_legacy_defaults() {
+        let sid = new_session_id();
+        let saved_state = build_terminal_panel_state_with_kind(
+            "Mainland_openwrt",
+            Some(TabColor::STAGING_YELLOW),
+            RestoredSessionKind::SavedSession {
+                session_id: sid,
+                subtitle: Some("root@192.168.1.1".to_owned()),
+            },
+        );
+        let parsed = parse_terminal_panel_payload(&saved_state.info).expect("parse saved");
+        assert_eq!(parsed.title, "Mainland_openwrt");
+        assert_eq!(parsed.tab_color, Some(TabColor::STAGING_YELLOW));
+        assert_eq!(
+            parsed.session_kind,
+            RestoredSessionKind::SavedSession {
+                session_id: sid,
+                subtitle: Some("root@192.168.1.1".to_owned()),
+            }
+        );
+
+        // Legacy v0.1.0 layout JSON without `session_kind` defaults to Local
+        let legacy_remote_info = PanelInfo::panel(serde_json::json!({
+            "title": "Mainland_openwrt",
+            "tab_color": { "r": 248, "g": 81, "b": 73 }
+        }));
+        let parsed_legacy =
+            parse_terminal_panel_payload(&legacy_remote_info).expect("parse legacy");
+        assert_eq!(parsed_legacy.session_kind, RestoredSessionKind::Local);
+
+        // Legacy remote titles must not be reused as local shell tab names
+        assert_eq!(
+            normalize_restored_local_title(Some(parsed_legacy.title)),
+            None
+        );
+        assert_eq!(
+            normalize_restored_local_title(Some("Local Shell 3".to_owned())),
+            Some("Local Shell 3".to_owned())
+        );
+        assert_eq!(
+            normalize_restored_local_title(Some("Local PTY".to_owned())),
+            Some("Local PTY".to_owned())
+        );
+        assert_eq!(normalize_restored_local_title(Some("   ".to_owned())), None);
+
+        // RetryTarget and TerminalPanelEvent equality checks
+        assert_eq!(
+            RetryTarget::SavedSession(sid),
+            RetryTarget::SavedSession(sid)
+        );
+        assert_ne!(RetryTarget::LocalPty, RetryTarget::SavedSession(sid));
+        assert_eq!(
+            TerminalPanelEvent::EditSessionRequested(sid),
+            TerminalPanelEvent::EditSessionRequested(sid)
+        );
     }
 }

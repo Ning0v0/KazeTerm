@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0)"
+        description: "Release tag to build and publish (e.g. v0.1.1)"
         required: true
         type: string
 
@@ -130,6 +130,13 @@ jobs:
         run: |
           "target/${{ matrix.target }}/release/${{ matrix.binary }}" --smoke-check
 
+      - name: Ensure librsvg is installed for macOS app icon generation
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v rsvg-convert >/dev/null 2>&1; then
+            brew install librsvg
+          fi
+
       - name: Package macOS .app and DMG
         if: runner.os == 'macOS'
         env:
@@ -176,7 +183,7 @@ jobs:
 
           $rawVer = ($env:RELEASE_TAG -replace '^v', '') -replace '-.*$', ''
           if ([string]::IsNullOrWhiteSpace($rawVer)) {
-            $rawVer = "0.1.0"
+            $rawVer = "0.1.1"
           }
           $msiName = "KazeTerm-$($env:RELEASE_TAG)-${{ matrix.package }}.msi"
           wix build `
@@ -347,6 +354,12 @@ jobs:
           lipo -info kazeterm-universal
           bash scripts/ci/check-binary-links.sh kazeterm-universal aarch64-apple-darwin
           ./kazeterm-universal --smoke-check
+
+      - name: Ensure librsvg is installed for macOS Universal app icon generation
+        run: |
+          if ! command -v rsvg-convert >/dev/null 2>&1; then
+            brew install librsvg
+          fi
 
       - name: Package Universal DMG
         env:

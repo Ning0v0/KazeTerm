@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M6 Complete — `v0.1.0` Released (All M0–M6 Milestones Complete)
+* **Current Stage**: M6 Complete — `v0.1.1` Released (macOS UX & Bugfix Release)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -631,3 +631,17 @@
   * **Release publication (`publish-release`)**: Generates `SHA256SUMS.txt` and publishes stable `v0.1.0` via `softprops/action-gh-release@v2` (`prerelease: false` for non-prerelease tags) with zero binary artifacts committed to Git.
 * **Verification**: Workflow YAML, SVG/WXS XML, and shell syntax checks passed; `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`184` passed, `0` failed, `1` ignored), `bash scripts/ci/pure-rust-policy.sh`, `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, and `cargo run -p desktop -- --smoke-check` all exited `0`.
 * **Milestone status**: **M0–M6 Complete (`v0.1.0`)**.
+
+### 2026-12-09 — KazeTerm v0.1.1 Release (9 User-Reported Fixes)
+* **macOS Native Lifecycle & App Icon (Issues #1, #2)**:
+  * `crates/ui/src/app.rs`, `keybindings.rs`, `lib.rs`, `workspace/mod.rs`: Extracted `open_main_window`, registered `Application::on_reopen` to reopen the window on Dock click when no windows remain, added `CommandId::NewWindow` (`NewWindow`, `cmd-n` / `ctrl-shift-n`), and reused global `WorkspaceVaultHandle` / `WorkspaceIntelligenceHandle` / `WorkspaceHighlightHandle` across reopened/secondary windows to avoid `redb` exclusive-lock conflicts.
+  * `scripts/ci/package-macos-dmg.sh`, `.github/workflows/release.yml`: Dynamically rasterizes `packaging/assets/kazeterm.svg` (`rsvg-convert` / `qlmanage` / pure-Python stdlib SVG fallback), generates all 10 macOS iconset PNGs via `sips`, compiles `Contents/Resources/KazeTerm.icns` (`iconutil` with `.icns` container fallback), wires `<key>CFBundleIconFile</key><string>KazeTerm</string>` in `Info.plist`, and ensures `librsvg` on macOS release runners.
+* **Tab Restore Semantics & Connection Retry (Issues #3, #9)**:
+  * `crates/ui/src/workspace/panels.rs`, `workspace/mod.rs`, `session_manager.rs`: Extended `TerminalPanelPayload` with backwards-compatible `RestoredSessionKind` (`Local` default, `SavedSession { session_id, subtitle }`), added `normalize_restored_local_title` so legacy remote tab names never masquerade as local shells, added `TerminalPanelContent::Disconnected` (Direction A card with `Connect` + `Edit Session`, zero auto-spawned local PTY), upgraded `TerminalPanelContent::Error` with `Retry` + `Edit Session`, added `RetryTarget` + `TerminalPanelEvent` for in-place reconnection on the same tab, and wired Vault-unlock auto-resume (`pending_vault_connect`).
+* **Session Manager Actions, SSH Key Picker & Drag-and-Drop (Issues #4, #6, #7, #8)**:
+  * `crates/ui/src/workspace/session_manager.rs`, `workspace/mod.rs`: Fixed row text truncation (`min_w_0 flex_1 overflow_hidden truncate`), added an always-visible `···` dropdown action menu plus right-click `.context_menu` (`Connect`, `Edit Session`, `Duplicate`, `Move to Folder...`, `Delete Session`), added a `Browse...` native file picker (`prompt_pick_identity_file`) for `AuthMethod::PublicKey`, and implemented GPUI `.on_drag` / `.drag_over` / `.on_drop` (`DraggedSession`) to move sessions into folders and a bottom `Root / Ungrouped` drop zone.
+* **SFTP File-Type Icons (Issue #5)**:
+  * `crates/ui/src/workspace/sftp_explorer.rs`: Added `sftp_entry_icon` mapping directories (`Folder`), symlinks (`FileSymlink`), and file extensions (code, config, archive, image, text/docs, generic `File`) with Direction A semantic colors, replacing `"DIR"`/`"FILE"` text badges.
+* **Version Bump & Local Verification**:
+  * Bumped workspace version to `0.1.1` in `Cargo.toml` (and fallback version strings in `package-macos-dmg.sh` and `release.yml`).
+  * Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`187` passed, `0` failed, `1` ignored; Telnet loopback tests run outside macOS sandbox), `bash scripts/ci/pure-rust-policy.sh` (`3088` entries across 6 targets), `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `target/debug/kazeterm --smoke-check` (`KazeTerm 0.1.1`), and local DMG packaging verification (`KazeTerm.icns` 127 KiB + `CFBundleIconFile` + `0.1.1`).

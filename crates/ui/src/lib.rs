@@ -10,8 +10,8 @@ pub mod theme;
 pub mod workspace;
 
 pub use app::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, KazeTermRootView, QUIT_KEYSTROKE, Quit,
-    WINDOW_TITLE, run_desktop_app,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, KazeTermRootView, NewWindow, QUIT_KEYSTROKE, Quit,
+    WINDOW_TITLE, open_main_window, run_desktop_app,
 };
 pub use keybindings::{
     ActiveKeybindings, CloseActiveTab, CommandId, CycleTabColor, CycleTheme, FocusSessionSearch,

@@ -16,6 +16,7 @@ pub mod titlebar;
 pub mod transfer_manager;
 pub mod transfer_queue;
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -27,9 +28,9 @@ use core_types::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Global, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    AnyElement, App, AppContext as _, Context, Entity, EntityId, Global, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Placement, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -57,17 +58,18 @@ use self::layout::{
     default_dock_area_state,
 };
 use self::panels::{
-    TAB_COLOR_BLUE, TerminalPanel, into_dock_panel, next_tab_color, register_workspace_panels,
-    tab_color_to_hsla,
+    RetryTarget, TAB_COLOR_BLUE, TerminalPanel, TerminalPanelEvent, into_dock_panel,
+    next_tab_color, register_workspace_panels, tab_color_to_hsla,
 };
 use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::sender_panel::{BroadcastTargetInfo, SendTarget, resolve_broadcast_targets};
 use self::session_launcher::{
-    default_vault_path, resolve_expect_rules, resolve_serial_launch_plan, resolve_ssh_launch_plan,
-    resolve_telnet_launch_plan,
+    LaunchError, default_vault_path, resolve_expect_rules, resolve_serial_launch_plan,
+    resolve_ssh_launch_plan, resolve_telnet_launch_plan,
 };
 use self::session_manager::{
     AuthKind, SessionEditorView, SessionManagerPanel, VaultIdleLockMonitor, WorkspaceVaultHandle,
+    format_session_subtitle,
 };
 use self::sftp_explorer::{ActiveSftpContext, WorkspaceSftpHandle};
 use self::status_bar::{RemoteMetricsSummary, StatusBarSnapshot, render_status_bar};
@@ -121,6 +123,8 @@ pub struct WorkspaceView {
     highlight_engine: Arc<RwLock<HighlightEngine>>,
     active_theme: ThemeId,
     palette: Option<Entity<CommandPaletteOverlay>>,
+    subscribed_terminals: HashSet<EntityId>,
+    pending_vault_connect: Option<(WeakEntity<TerminalPanel>, SessionId)>,
     _subscriptions: Vec<Subscription>,
     save_task: Option<Task<()>>,
     _status_poll_task: Task<()>,
@@ -152,19 +156,39 @@ impl WorkspaceView {
         let keybindings = keybinding_store.load_or_default();
         bind_workspace_keys(&keybindings, cx);
 
-        let vault = VaultStore::open(default_vault_path())
-            .map(Arc::new)
-            .map_err(|err| format!("Failed to open session vault: {err}"));
-        let vault_idle_lock = Arc::new(VaultIdleLockMonitor::new(settings.vault_auto_lock_secs));
+        let (vault, vault_idle_lock) = match cx
+            .try_global::<WorkspaceVaultHandle>()
+            .filter(|handle| handle.store.is_ok())
+        {
+            Some(handle) => (handle.store.clone(), Arc::clone(&handle.idle_lock)),
+            None => (
+                VaultStore::open(default_vault_path())
+                    .map(Arc::new)
+                    .map_err(|err| format!("Failed to open session vault: {err}")),
+                Arc::new(VaultIdleLockMonitor::new(settings.vault_auto_lock_secs)),
+            ),
+        };
+        vault_idle_lock.set_timeout_secs(settings.vault_auto_lock_secs);
         let sftp_ctx = ActiveSftpContext::new();
         sftp_ctx.configure_settings(settings.sftp_follow_cwd, settings_store.clone());
         let transfer_manager = TransferManager::with_default_runtime();
         let remote_edit_manager = RemoteEditManager::with_default_runtime();
-        let intelligence = WorkspaceIntelligence::new(settings.autocomplete_enabled);
-        intelligence.configure_settings(settings.autocomplete_enabled, settings_store.clone());
-        let mut hl = HighlightEngine::with_defaults();
-        hl.set_enabled(settings.keyword_highlighting_enabled);
-        let highlight_engine = Arc::new(RwLock::new(hl));
+        let intelligence = match cx.try_global::<WorkspaceIntelligenceHandle>() {
+            Some(handle) => Arc::clone(&handle.state),
+            None => {
+                let intel = WorkspaceIntelligence::new(settings.autocomplete_enabled);
+                intel.configure_settings(settings.autocomplete_enabled, settings_store.clone());
+                intel
+            }
+        };
+        let highlight_engine = match cx.try_global::<WorkspaceHighlightHandle>() {
+            Some(handle) => Arc::clone(&handle.engine),
+            None => {
+                let mut hl = HighlightEngine::with_defaults();
+                hl.set_enabled(settings.keyword_highlighting_enabled);
+                Arc::new(RwLock::new(hl))
+            }
+        };
         let workspace_weak = cx.entity().downgrade();
         cx.set_global(WorkspaceVaultHandle {
             store: vault.clone(),
@@ -269,18 +293,52 @@ impl WorkspaceView {
             highlight_engine,
             active_theme,
             palette: None,
+            subscribed_terminals: HashSet::new(),
+            pending_vault_connect: None,
             _subscriptions: vec![sub],
             save_task: None,
             _status_poll_task: status_poll_task,
         };
+        view.subscribe_all_center_terminals(window, cx);
         view.focus_active_terminal(window, cx);
         view.sync_active_sftp(cx);
         view
     }
 
+    fn subscribe_terminal_panel(
+        &mut self,
+        panel: &Entity<TerminalPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.subscribed_terminals.insert(panel.entity_id()) {
+            return;
+        }
+        let sub = cx.subscribe_in(
+            panel,
+            window,
+            |this, panel, event: &TerminalPanelEvent, window, cx| match event {
+                TerminalPanelEvent::RetryRequested => {
+                    this.retry_terminal_panel(panel.clone(), window, cx);
+                }
+                TerminalPanelEvent::EditSessionRequested(session_id) => {
+                    this.open_session_editor_for(*session_id, window, cx);
+                }
+            },
+        );
+        self._subscriptions.push(sub);
+    }
+
+    fn subscribe_all_center_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for panel in self.center_terminals(cx) {
+            self.subscribe_terminal_panel(&panel, window, cx);
+        }
+    }
+
     /// Spawn a new live local PTY [`TerminalPanel`] tab in the Center dock and focus it.
     pub fn new_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.new(|cx| TerminalPanel::spawn_local(None, cx));
+        self.subscribe_terminal_panel(&panel, window, cx);
         let focus = panel.read(cx).terminal_focus_handle(cx);
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(
@@ -310,6 +368,7 @@ impl WorkspaceView {
             .get_session(session_id)
             .map_err(|err| format!("Failed to read session: {err}"))?
             .ok_or_else(|| format!("Session {session_id} no longer exists."))?;
+        let subtitle = Some(format_session_subtitle(&profile));
 
         match profile.protocol {
             ProtocolKind::LocalPty => {
@@ -323,7 +382,9 @@ impl WorkspaceView {
                         expect_rules,
                         cx,
                     )
+                    .with_saved_session_metadata(profile.id, subtitle)
                 });
+                self.subscribe_terminal_panel(&panel, window, cx);
                 let focus = panel.read(cx).terminal_focus_handle(cx);
                 self.dock_area.update(cx, |area, cx| {
                     area.add_panel_view(
@@ -359,14 +420,16 @@ impl WorkspaceView {
                 };
 
                 let panel = cx.new(|cx| {
-                    TerminalPanel::connecting(
+                    TerminalPanel::connecting_saved_session(
                         plan.session_id,
                         plan.title.clone(),
                         plan.tab_color,
+                        subtitle,
                         status_detail,
                         cx,
                     )
                 });
+                self.subscribe_terminal_panel(&panel, window, cx);
                 let panel_weak = panel.downgrade();
 
                 self.dock_area.update(cx, |area, cx| {
@@ -413,14 +476,16 @@ impl WorkspaceView {
                     plan.config.summary()
                 );
                 let panel = cx.new(|cx| {
-                    TerminalPanel::connecting(
+                    TerminalPanel::connecting_saved_session(
                         plan.session_id,
                         plan.title.clone(),
                         plan.tab_color,
+                        subtitle,
                         status_detail,
                         cx,
                     )
                 });
+                self.subscribe_terminal_panel(&panel, window, cx);
                 let panel_weak = panel.downgrade();
 
                 self.dock_area.update(cx, |area, cx| {
@@ -458,14 +523,16 @@ impl WorkspaceView {
                     plan.config.host, plan.config.port
                 );
                 let panel = cx.new(|cx| {
-                    TerminalPanel::connecting(
+                    TerminalPanel::connecting_saved_session(
                         plan.session_id,
                         plan.title.clone(),
                         plan.tab_color,
+                        subtitle,
                         status_detail,
                         cx,
                     )
                 });
+                self.subscribe_terminal_panel(&panel, window, cx);
                 let panel_weak = panel.downgrade();
 
                 self.dock_area.update(cx, |area, cx| {
@@ -497,6 +564,277 @@ impl WorkspaceView {
                 );
                 Ok(())
             }
+        }
+    }
+
+    /// Reconnect or retry an existing [`TerminalPanel`] tab in-place without opening a duplicate tab.
+    pub fn retry_terminal_panel(
+        &mut self,
+        panel: Entity<TerminalPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = panel.read(cx).retry_target().cloned() else {
+            return;
+        };
+
+        match target {
+            RetryTarget::LocalPty => {
+                panel.update(cx, |p, cx| {
+                    p.attach_local_pty(None, None, Vec::new(), window, cx);
+                });
+                cx.notify();
+            }
+            RetryTarget::SavedSession(session_id) => {
+                self.vault_idle_lock.record_activity();
+                let store = match &self.vault {
+                    Ok(store) => store,
+                    Err(err) => {
+                        let msg = err.clone();
+                        panel.update(cx, |p, cx| p.set_connection_error(msg, cx));
+                        return;
+                    }
+                };
+
+                let profile = match store.get_session(session_id) {
+                    Ok(Some(profile)) => profile,
+                    Ok(None) => {
+                        panel.update(cx, |p, cx| {
+                            p.set_connection_error(
+                                format!("Session {session_id} no longer exists in Vault."),
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                    Err(err) => {
+                        panel.update(cx, |p, cx| {
+                            p.set_connection_error(format!("Failed to read session: {err}"), cx);
+                        });
+                        return;
+                    }
+                };
+                let subtitle = Some(format_session_subtitle(&profile));
+
+                match profile.protocol {
+                    ProtocolKind::LocalPty => match resolve_expect_rules(store, &profile) {
+                        Ok(expect_rules) => {
+                            panel.update(cx, |p, cx| {
+                                p.attach_local_pty(
+                                    Some(profile.name),
+                                    Some(profile.tab_color),
+                                    expect_rules,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(LaunchError::VaultLocked) => {
+                            self.prompt_unlock_for_pending_connect(&panel, session_id, window, cx);
+                        }
+                        Err(err) => {
+                            panel.update(cx, |p, cx| p.set_connection_error(err.to_string(), cx));
+                        }
+                    },
+                    ProtocolKind::Ssh => match resolve_ssh_launch_plan(store, session_id) {
+                        Ok(plan) => {
+                            let status_detail = if plan.jump_hops.is_empty() {
+                                format!(
+                                    "Connecting to {}@{}:{}...",
+                                    plan.target.username, plan.target.host, plan.target.port
+                                )
+                            } else {
+                                format!(
+                                    "Connecting via {} jump hop(s) to {}@{}:{}...",
+                                    plan.jump_hops.len(),
+                                    plan.target.username,
+                                    plan.target.host,
+                                    plan.target.port
+                                )
+                            };
+                            panel.update(cx, |p, cx| {
+                                p.set_connecting(
+                                    Some(plan.title.clone()),
+                                    Some(plan.tab_color),
+                                    Some(subtitle),
+                                    status_detail,
+                                    cx,
+                                );
+                            });
+                            let panel_weak = panel.downgrade();
+                            let join_handle = tokio_handle().spawn(async move {
+                                let (transport, events) = SshTransport::connect_via_jump_chain(
+                                    plan.jump_hops,
+                                    plan.target,
+                                )
+                                .await
+                                .map_err(|err| err.to_string())?;
+                                for rule in plan.port_forwards {
+                                    if let Err(err) = transport.start_port_forward(rule).await {
+                                        let _ = transport.close().await;
+                                        return Err(format!("Port forward setup failed: {err}"));
+                                    }
+                                }
+                                Ok::<_, String>((
+                                    Arc::new(transport) as Arc<dyn SessionTransport>,
+                                    events,
+                                ))
+                            });
+                            self.attach_async_transport(
+                                panel_weak,
+                                join_handle,
+                                plan.expect_rules,
+                                "SSH",
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(LaunchError::VaultLocked) => {
+                            self.prompt_unlock_for_pending_connect(&panel, session_id, window, cx);
+                        }
+                        Err(err) => {
+                            panel.update(cx, |p, cx| p.set_connection_error(err.to_string(), cx));
+                        }
+                    },
+                    ProtocolKind::Serial => match resolve_serial_launch_plan(store, session_id) {
+                        Ok(plan) => {
+                            let status_detail = format!(
+                                "Opening serial port {} ({})...",
+                                plan.config.port_name,
+                                plan.config.summary()
+                            );
+                            panel.update(cx, |p, cx| {
+                                p.set_connecting(
+                                    Some(plan.title.clone()),
+                                    Some(plan.tab_color),
+                                    Some(subtitle),
+                                    status_detail,
+                                    cx,
+                                );
+                            });
+                            let panel_weak = panel.downgrade();
+                            let join_handle = tokio_handle().spawn_blocking(move || {
+                                let (transport, events) = SerialTransport::open(plan.config)
+                                    .map_err(|err| err.to_string())?;
+                                Ok::<_, String>((
+                                    Arc::new(transport) as Arc<dyn SessionTransport>,
+                                    events,
+                                ))
+                            });
+                            self.attach_async_transport(
+                                panel_weak,
+                                join_handle,
+                                plan.expect_rules,
+                                "Serial",
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(LaunchError::VaultLocked) => {
+                            self.prompt_unlock_for_pending_connect(&panel, session_id, window, cx);
+                        }
+                        Err(err) => {
+                            panel.update(cx, |p, cx| p.set_connection_error(err.to_string(), cx));
+                        }
+                    },
+                    ProtocolKind::Telnet => match resolve_telnet_launch_plan(store, session_id) {
+                        Ok(plan) => {
+                            let status_detail = format!(
+                                "Connecting to telnet://{}:{}...",
+                                plan.config.host, plan.config.port
+                            );
+                            panel.update(cx, |p, cx| {
+                                p.set_connecting(
+                                    Some(plan.title.clone()),
+                                    Some(plan.tab_color),
+                                    Some(subtitle),
+                                    status_detail,
+                                    cx,
+                                );
+                            });
+                            let panel_weak = panel.downgrade();
+                            let join_handle = tokio_handle().spawn(async move {
+                                let (transport, events) =
+                                    TelnetTransport::connect(plan.config, TerminalSize::default())
+                                        .await
+                                        .map_err(|err| err.to_string())?;
+                                Ok::<_, String>((
+                                    Arc::new(transport) as Arc<dyn SessionTransport>,
+                                    events,
+                                ))
+                            });
+                            self.attach_async_transport(
+                                panel_weak,
+                                join_handle,
+                                plan.expect_rules,
+                                "Telnet",
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(LaunchError::VaultLocked) => {
+                            self.prompt_unlock_for_pending_connect(&panel, session_id, window, cx);
+                        }
+                        Err(err) => {
+                            panel.update(cx, |p, cx| p.set_connection_error(err.to_string(), cx));
+                        }
+                    },
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn prompt_unlock_for_pending_connect(
+        &mut self,
+        panel: &Entity<TerminalPanel>,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_vault_connect = Some((panel.downgrade(), session_id));
+        panel.update(cx, |p, cx| {
+            p.set_disconnected_note(
+                "Vault is locked — unlock Vault in the Sessions sidebar to connect.",
+                cx,
+            );
+        });
+        if !self.dock_area.read(cx).is_dock_open(DockPlacement::Left) {
+            self.dock_area.update(cx, |area, cx| {
+                area.toggle_dock(DockPlacement::Left, window, cx);
+            });
+        }
+        if let Some(session_panel) = self.session_manager_entity(cx) {
+            let pid = PanelId::from(session_panel.entity_id());
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(pid, window, cx);
+            });
+            session_panel.update(cx, |sm, cx| sm.open_vault_drawer_action(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Resume connecting a restored/errored terminal tab after the user unlocks the Vault.
+    pub fn resume_pending_vault_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((panel_weak, _session_id)) = self.pending_vault_connect.take()
+            && let Some(panel) = panel_weak.upgrade()
+            && !panel.read(cx).is_closed()
+        {
+            self.retry_terminal_panel(panel, window, cx);
+        }
+    }
+
+    /// Open the Session Manager edit modal for `session_id` (triggered from failed/disconnected tabs).
+    pub fn open_session_editor_for(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session_panel) = self.session_manager_entity(cx) {
+            session_panel.update(cx, |sm, cx| {
+                sm.open_session_editor_by_id(session_id, window, cx);
+            });
         }
     }
 
@@ -578,6 +916,7 @@ impl WorkspaceView {
         });
 
         let new_panel = cx.new(|cx| TerminalPanel::spawn_local(None, cx));
+        self.subscribe_terminal_panel(&new_panel, window, cx);
         let new_panel_id = PanelId::from(new_panel.entity_id());
         let focus = new_panel.read(cx).terminal_focus_handle(cx);
 
@@ -663,6 +1002,7 @@ impl WorkspaceView {
         let _ = self
             .dock_area
             .update(cx, |area, cx| area.load(default_state, window, cx));
+        self.subscribe_all_center_terminals(window, cx);
         self.focus_active_terminal(window, cx);
         let dumped = self.dock_area.read(cx).dump(cx);
         let _ = self.layout_store.save(&dumped);
@@ -1209,6 +1549,10 @@ impl WorkspaceView {
             CommandId::OpenKeybindings => {
                 self.open_command_palette(PaletteMode::KeybindingsEditor, window, cx);
             }
+            CommandId::NewWindow => {
+                crate::app::open_main_window(cx);
+                cx.activate(true);
+            }
             CommandId::Quit => cx.quit(),
         }
     }
@@ -1546,9 +1890,32 @@ fn render_session_editor_modal(
                 );
 
             if view.is_public_key() {
+                let key_panel = panel.clone();
                 body = body.child(editor_field(
                     "IDENTITY FILE",
-                    Input::new(&view.identity_file).xsmall(),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&view.identity_file).xsmall()),
+                        )
+                        .child(
+                            Button::new("session-editor-browse-key")
+                                .xsmall()
+                                .secondary()
+                                .icon(IconName::FolderOpen)
+                                .label("Browse...")
+                                .on_click(move |_ev, window, cx| {
+                                    key_panel.update(cx, |panel, cx| {
+                                        panel.prompt_pick_identity_file(window, cx);
+                                    });
+                                }),
+                        ),
                     muted,
                 ));
             }

@@ -27,7 +27,7 @@ pub const QUIT_KEYSTROKE: &str = "cmd-q";
 #[cfg(not(target_os = "macos"))]
 pub const QUIT_KEYSTROKE: &str = "ctrl-q";
 
-gpui_kit::actions!(kazeterm, [Quit]);
+gpui_kit::actions!(kazeterm, [Quit, NewWindow]);
 
 /// Root GPUI view hosting the 5-region IDE [`WorkspaceView`].
 pub struct KazeTermRootView {
@@ -54,33 +54,48 @@ impl Render for KazeTermRootView {
     }
 }
 
+/// Open a new centered KazeTerm desktop window.
+pub fn open_main_window(cx: &mut App) {
+    let bounds = WindowBounds::centered(
+        None,
+        size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+        cx,
+    );
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        ..TitleBar::window_options()
+    };
+
+    if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| KazeTermRootView::new(window, cx))
+    }) {
+        eprintln!("failed to open KazeTerm desktop window: {err}");
+    }
+}
+
 /// Launch the GPUI desktop event loop and open the centered frameless HiDPI window.
 pub fn run_desktop_app() {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx: &mut App| {
-            gpui_kit::init(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-
-            let keybindings = KeybindingStore::default_location().load_or_default();
-            bind_workspace_keys(&keybindings, cx);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            open_main_window(cx);
+        }
+        cx.activate(true);
+    });
+    app.run(|cx: &mut App| {
+        gpui_kit::init(cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &NewWindow, cx| {
+            open_main_window(cx);
             cx.activate(true);
-
-            let bounds = WindowBounds::centered(
-                None,
-                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-                cx,
-            );
-            let options = WindowOptions {
-                window_bounds: Some(bounds),
-                ..TitleBar::window_options()
-            };
-
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| KazeTermRootView::new(window, cx))
-            })
-            .expect("failed to open KazeTerm desktop window");
         });
+
+        let keybindings = KeybindingStore::default_location().load_or_default();
+        bind_workspace_keys(&keybindings, cx);
+        cx.activate(true);
+
+        open_main_window(cx);
+    });
 }
 
 #[cfg(test)]

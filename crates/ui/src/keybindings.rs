@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{Action, App, Global, KeyBinding, Keystroke, OperatingSystem};
 use serde::{Deserialize, Serialize};
 
-use crate::app::Quit;
+use crate::app::{NewWindow, Quit};
 use crate::workspace::layout::default_config_dir;
 
 /// Current serialized schema version for `keybindings.json`.
@@ -51,12 +51,13 @@ pub enum CommandId {
     FocusSessionSearch,
     LockVault,
     OpenKeybindings,
+    NewWindow,
     Quit,
 }
 
 impl CommandId {
     /// Complete ordered list of workspace commands exposed in the Command Palette & Keybindings Editor.
-    pub const ALL: [CommandId; 15] = [
+    pub const ALL: [CommandId; 16] = [
         CommandId::OpenCommandPalette,
         CommandId::NewLocalTab,
         CommandId::SplitRight,
@@ -71,6 +72,7 @@ impl CommandId {
         CommandId::FocusSessionSearch,
         CommandId::LockVault,
         CommandId::OpenKeybindings,
+        CommandId::NewWindow,
         CommandId::Quit,
     ];
 
@@ -91,6 +93,7 @@ impl CommandId {
             Self::FocusSessionSearch => "Focus Session Manager Search",
             Self::LockVault => "Lock Encrypted Vault",
             Self::OpenKeybindings => "Preferences: Customize Keybindings",
+            Self::NewWindow => "New Window",
             Self::Quit => "Quit KazeTerm",
         }
     }
@@ -98,7 +101,9 @@ impl CommandId {
     /// Category badge shown beside the command inside the Command Palette.
     pub const fn category(self) -> &'static str {
         match self {
-            Self::OpenCommandPalette | Self::OpenKeybindings | Self::Quit => "Workspace",
+            Self::OpenCommandPalette | Self::OpenKeybindings | Self::NewWindow | Self::Quit => {
+                "Workspace"
+            }
             Self::NewLocalTab | Self::SplitRight | Self::SplitDown | Self::CloseActiveTab => "Tab",
             Self::ToggleLeftDock
             | Self::ToggleRightDock
@@ -128,6 +133,7 @@ impl CommandId {
                 Self::FocusSessionSearch => &["cmd-shift-f"],
                 Self::LockVault => &["cmd-alt-l"],
                 Self::OpenKeybindings => &["cmd-,"],
+                Self::NewWindow => &["cmd-n"],
                 Self::Quit => &["cmd-q"],
             }
         } else {
@@ -146,6 +152,7 @@ impl CommandId {
                 Self::FocusSessionSearch => &["ctrl-shift-f"],
                 Self::LockVault => &["ctrl-alt-l"],
                 Self::OpenKeybindings => &["ctrl-,"],
+                Self::NewWindow => &["ctrl-shift-n"],
                 Self::Quit => &["ctrl-q"],
             }
         }
@@ -168,6 +175,7 @@ impl CommandId {
             Self::FocusSessionSearch => Box::new(FocusSessionSearch),
             Self::LockVault => Box::new(LockVault),
             Self::OpenKeybindings => Box::new(OpenKeybindings),
+            Self::NewWindow => Box::new(NewWindow),
             Self::Quit => Box::new(Quit),
         }
     }

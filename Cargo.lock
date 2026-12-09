@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ui",
 ]
@@ -4069,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "intelligence"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-types",
  "redb",
@@ -6097,7 +6097,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-types",
  "portable-pty",
@@ -7860,7 +7860,7 @@ dependencies = [
 
 [[package]]
 name = "term-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "core-types",
@@ -8264,7 +8264,7 @@ dependencies = [
 
 [[package]]
 name = "ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "core-types",
@@ -8456,7 +8456,7 @@ dependencies = [
 
 [[package]]
 name = "vault"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "argon2",

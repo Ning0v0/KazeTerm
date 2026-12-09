@@ -23,7 +23,7 @@ use gpui_kit::{
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div,
     prelude::FluentBuilder as _,
@@ -596,6 +596,115 @@ struct FolderEditorState {
     input: Entity<InputState>,
 }
 
+#[derive(Clone)]
+struct DraggedSession {
+    id: SessionId,
+    name: SharedString,
+}
+
+struct DraggedSessionPreview {
+    name: SharedString,
+}
+
+impl Render for DraggedSessionPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(RADIUS_INPUT))
+            .border_1()
+            .border_color(theme.primary)
+            .bg(theme.muted)
+            .text_xs()
+            .text_color(theme.foreground)
+            .child(
+                Icon::new(IconName::Terminal)
+                    .size(px(12.0))
+                    .text_color(theme.primary),
+            )
+            .child(self.name.clone())
+    }
+}
+
+fn build_session_action_menu(
+    menu: PopupMenu,
+    panel: Entity<SessionManagerPanel>,
+    profile: SessionProfile,
+) -> PopupMenu {
+    let connect_panel = panel.clone();
+    let connect_id = profile.id;
+    let edit_panel = panel.clone();
+    let edit_profile = profile.clone();
+    let dup_panel = panel.clone();
+    let dup_id = profile.id;
+    let move_panel = panel.clone();
+    let move_id = profile.id;
+    let move_name = profile.name.clone();
+    let move_current_folder = format_folder_path(&profile.folder);
+    let del_panel = panel;
+    let del_profile = profile;
+
+    menu.item(PopupMenuItem::new("Connect").icon(IconName::Play).on_click(
+        move |_ev, window, cx| {
+            connect_panel.update(cx, |p, cx| {
+                p.launch_session(connect_id, window, cx);
+            });
+        },
+    ))
+    .item(
+        PopupMenuItem::new("Edit Session")
+            .icon(IconName::Pencil)
+            .on_click(move |_ev, window, cx| {
+                edit_panel.update(cx, |p, cx| {
+                    p.open_session_editor(Some(&edit_profile), window, cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Duplicate")
+            .icon(IconName::Copy)
+            .on_click(move |_ev, _window, cx| {
+                dup_panel.update(cx, |p, cx| {
+                    p.clone_session(dup_id, cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Move to Folder...")
+            .icon(IconName::FolderInput)
+            .on_click(move |_ev, window, cx| {
+                move_panel.update(cx, |p, cx| {
+                    p.open_folder_editor(
+                        FolderEditorMode::MoveSession {
+                            session_id: move_id,
+                            session_name: move_name.clone(),
+                        },
+                        &move_current_folder,
+                        "Target folder path",
+                        window,
+                        cx,
+                    );
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("Delete Session")
+            .icon(IconName::Trash)
+            .danger()
+            .on_click(move |_ev, _window, cx| {
+                del_panel.update(cx, |p, cx| {
+                    p.delete_session(&del_profile, cx);
+                });
+            }),
+    )
+}
+
 /// Live encrypted session tree, vault lock/unlock drawer, CRUD forms, and OpenSSH importer.
 pub struct SessionManagerPanel {
     focus_handle: FocusHandle,
@@ -989,6 +1098,13 @@ impl SessionManagerPanel {
                             VaultDrawerMode::ChangePassword => "Master password updated.",
                         };
                         panel.set_info_notice(action_msg);
+                        if matches!(mode, VaultDrawerMode::Initialize | VaultDrawerMode::Unlock)
+                            && let Some(ws) = panel.workspace.clone()
+                        {
+                            let _ = ws.update(cx, |ws, cx| {
+                                ws.resume_pending_vault_connect(window, cx);
+                            });
+                        }
                         cx.notify();
                     }
                     Err(err) => {
@@ -998,6 +1114,70 @@ impl SessionManagerPanel {
                         }
                         cx.notify();
                     }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the Vault unlock/init drawer from workspace components (e.g. restored tab Connect).
+    pub(crate) fn open_vault_drawer_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_vault_drawer(window, cx);
+    }
+
+    /// Open the Session Editor modal for an existing `session_id` (e.g. from a failed tab).
+    pub(crate) fn open_session_editor_by_id(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = self
+            .all_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .cloned()
+            .or_else(|| {
+                self.vault_store()
+                    .ok()
+                    .and_then(|store| store.get_session(session_id).ok().flatten())
+            });
+        if let Some(profile) = profile {
+            self.open_session_editor(Some(&profile), window, cx);
+        } else {
+            self.set_error_notice(format!("Session {session_id} no longer exists."));
+            cx.notify();
+        }
+    }
+
+    /// Open a native file picker to choose an SSH private key for `AuthKind::PublicKey`.
+    pub(crate) fn prompt_pick_identity_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select SSH private key".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = path.to_string_lossy().into_owned();
+            let _ = this.update_in(cx, |panel, window, cx| {
+                if let Some(editor) = panel.session_editor.as_mut() {
+                    editor
+                        .identity_file
+                        .update(cx, |input, cx| input.set_value(path_str, window, cx));
+                    editor.error = None;
+                    panel.notify_workspace(cx);
+                    cx.notify();
                 }
             });
         })
@@ -2047,6 +2227,54 @@ impl SessionManagerPanel {
         cx.notify();
     }
 
+    fn move_session_to_folder(
+        &mut self,
+        session_id: SessionId,
+        session_name: SharedString,
+        target_folder: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(store) = self.vault_store().map(Arc::clone) else {
+            return;
+        };
+        let target_for_db = target_folder.clone();
+        cx.spawn(async move |this, cx| {
+            let res = tokio_handle()
+                .spawn_blocking(move || store.move_session(session_id, &target_for_db))
+                .await
+                .unwrap_or_else(|err| {
+                    Err(core_types::VaultError::Storage(format!(
+                        "move session worker panicked: {err}"
+                    )))
+                });
+            let _ = this.update(cx, |panel, cx| {
+                match res {
+                    Ok(()) => {
+                        let segments = parse_folder_path(&target_folder);
+                        for idx in 1..=segments.len() {
+                            panel.collapsed_folders.remove(&segments[..idx].join("/"));
+                        }
+                        panel.record_vault_activity();
+                        panel.refresh_data_async(cx);
+                        if segments.is_empty() {
+                            panel.set_info_notice(format!("Moved '{session_name}' to Root."));
+                        } else {
+                            panel.set_info_notice(format!(
+                                "Moved '{session_name}' to '{}'.",
+                                format_folder_path(&segments)
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        panel.set_error_notice(format!("Failed to move session: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Trigger default OpenSSH `~/.ssh/config` import directly.
     pub fn import_openssh_action(&mut self, cx: &mut Context<Self>) {
         self.import_openssh_config(cx);
@@ -2713,6 +2941,13 @@ impl SessionManagerPanel {
                 .into_any_element();
         }
 
+        let primary = theme.primary;
+        let has_folders = self
+            .rows
+            .iter()
+            .any(|row| matches!(row, SessionTreeRow::Folder { .. }));
+        let panel_entity = cx.entity();
+
         let mut list = div()
             .id("session-tree-scroll")
             .flex_1()
@@ -2734,6 +2969,7 @@ impl SessionManagerPanel {
                     let indent = px((*depth as f32) * 12.0);
                     let arrow = if *expanded { "v" } else { ">" };
                     let path_toggle = path.clone();
+                    let path_drop = path.clone();
                     let path_rename = path.clone();
                     let path_delete = path.clone();
 
@@ -2749,6 +2985,21 @@ impl SessionManagerPanel {
                             .pr(px(4.0))
                             .py(px(3.0))
                             .rounded(px(4.0))
+                            .border_1()
+                            .border_color(theme.transparent)
+                            .drag_over::<DraggedSession>(move |style, _, _, _| {
+                                style.border_color(primary).bg(Hsla { a: 0.14, ..primary })
+                            })
+                            .on_drop::<DraggedSession>(cx.listener(
+                                move |this, dragged: &DraggedSession, _window, cx| {
+                                    this.move_session_to_folder(
+                                        dragged.id,
+                                        dragged.name.clone(),
+                                        path_drop.clone(),
+                                        cx,
+                                    );
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.toggle_folder(&path_toggle, cx);
                             }))
@@ -2758,22 +3009,29 @@ impl SessionManagerPanel {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.0))
+                                    .min_w_0()
                                     .flex_1()
                                     .overflow_hidden()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(arrow),
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme.foreground)
                                             .child(name.clone()),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(format!("({session_count})")),
@@ -2781,6 +3039,7 @@ impl SessionManagerPanel {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -2827,13 +3086,16 @@ impl SessionManagerPanel {
                         .unwrap_or(theme.muted_foreground);
 
                     let launch_id = profile.id;
-                    let go_id = profile.id;
                     let edit_profile = profile.clone();
-                    let clone_id = profile.id;
-                    let move_id = profile.id;
-                    let move_name = profile.name.clone();
-                    let move_current_folder = format_folder_path(&profile.folder);
                     let del_profile = profile.clone();
+                    let menu_panel = panel_entity.clone();
+                    let menu_profile = profile.clone();
+                    let ctx_panel = panel_entity.clone();
+                    let ctx_profile = profile.clone();
+                    let drag_payload = DraggedSession {
+                        id: profile.id,
+                        name: SharedString::from(profile.name.clone()),
+                    };
 
                     list = list.child(
                         div()
@@ -2849,6 +3111,10 @@ impl SessionManagerPanel {
                             .border_1()
                             .border_color(theme.transparent)
                             .hover(|style| style.bg(theme.muted).border_color(theme.border))
+                            .on_drag(drag_payload, |dragged, _offset, _window, cx| {
+                                let name = dragged.name.clone();
+                                cx.new(|_| DraggedSessionPreview { name })
+                            })
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 if ev.click_count() >= 2 {
                                     this.launch_session(launch_id, window, cx);
@@ -2860,9 +3126,17 @@ impl SessionManagerPanel {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                    .min_w_0()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
                                             .px(px(5.0))
                                             .py(px(1.0))
                                             .rounded(px(4.0))
@@ -2876,9 +3150,27 @@ impl SessionManagerPanel {
                                             .min_w_0()
                                             .flex_1()
                                             .overflow_hidden()
+                                            .truncate()
                                             .text_size(px(12.0))
                                             .text_color(theme.foreground)
                                             .child(profile.name.clone()),
+                                    )
+                                    .child(
+                                        Button::new(("session-more", idx))
+                                            .xsmall()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex_shrink_0()
+                                            .ghost()
+                                            .icon(IconName::Ellipsis)
+                                            .tooltip("Session actions")
+                                            .dropdown_menu(move |menu, _window, _cx| {
+                                                build_session_action_menu(
+                                                    menu,
+                                                    menu_panel.clone(),
+                                                    menu_profile.clone(),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
@@ -2889,35 +3181,26 @@ impl SessionManagerPanel {
                                     .justify_between()
                                     .gap(px(4.0))
                                     .pl(px(12.0))
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .min_w_0()
                                             .flex_1()
                                             .overflow_hidden()
+                                            .truncate()
                                             .text_size(px(11.0))
                                             .text_color(theme.muted_foreground)
                                             .child(subtitle),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .gap(px(2.0))
                                             .opacity(0.0)
                                             .group_hover("session-row", |style| style.opacity(1.0))
-                                            .child(
-                                                Button::new(("session-go", idx))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Play)
-                                                    .tooltip("Open session")
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev, window, cx| {
-                                                            this.launch_session(go_id, window, cx);
-                                                        },
-                                                    )),
-                                            )
                                             .child(
                                                 Button::new(("session-edit", idx))
                                                     .xsmall()
@@ -2928,39 +3211,6 @@ impl SessionManagerPanel {
                                                         move |this, _ev, window, cx| {
                                                             this.open_session_editor(
                                                                 Some(&edit_profile),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("session-dup", idx))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Copy)
-                                                    .tooltip("Duplicate session")
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev, _window, cx| {
-                                                            this.clone_session(clone_id, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("session-move", idx))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::FolderInput)
-                                                    .tooltip("Move session")
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev, window, cx| {
-                                                            this.open_folder_editor(
-                                                                FolderEditorMode::MoveSession {
-                                                                    session_id: move_id,
-                                                                    session_name: move_name.clone(),
-                                                                },
-                                                                &move_current_folder,
-                                                                "Target folder path",
                                                                 window,
                                                                 cx,
                                                             );
@@ -2980,11 +3230,51 @@ impl SessionManagerPanel {
                                                     )),
                                             ),
                                     ),
-                            ),
+                            )
+                            .context_menu(move |menu, _window, _cx| {
+                                build_session_action_menu(
+                                    menu,
+                                    ctx_panel.clone(),
+                                    ctx_profile.clone(),
+                                )
+                            }),
                     );
                 }
             }
         }
+
+        let mut root_drop = div()
+            .id("session-root-drop-zone")
+            .min_h(px(36.0))
+            .flex_1()
+            .mt(px(4.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(RADIUS_INPUT))
+            .border_1()
+            .border_color(theme.transparent)
+            .drag_over::<DraggedSession>(move |style, _, _, _| {
+                style.border_color(primary).bg(Hsla { a: 0.14, ..primary })
+            })
+            .on_drop::<DraggedSession>(cx.listener(
+                |this, dragged: &DraggedSession, _window, cx| {
+                    this.move_session_to_folder(
+                        dragged.id,
+                        dragged.name.clone(),
+                        String::new(),
+                        cx,
+                    );
+                },
+            ));
+        if has_folders {
+            root_drop = root_drop.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.muted_foreground)
+                    .child("Drop here to move to Root (ungrouped)"),
+            );
+        }
+        list = list.child(root_drop);
 
         list.into_any_element()
     }
@@ -3315,5 +3605,44 @@ mod tests {
         let mut telnet_custom = SessionProfile::new("bbs", ProtocolKind::Telnet, "bbs.org");
         telnet_custom.telnet = Some(TelnetConfig::new("bbs.org").with_port(2323));
         assert_eq!(format_session_subtitle(&telnet_custom), "bbs.org:2323");
+    }
+
+    #[test]
+    fn move_session_into_folder_and_back_to_root_updates_tree_rows() {
+        let dir = tempdir().expect("tempdir");
+        let store =
+            VaultStore::open_with_kdf(dir.path().join("vault.redb"), KdfParams::for_testing())
+                .expect("open");
+
+        let item = profile("edge-router", "10.10.0.1", &[], &["net"]);
+        let item_id = item.id;
+        store.upsert_session(&item).expect("upsert");
+        store.create_folder("Prod/API").expect("create folder");
+
+        // Initially at root
+        let initial_rows =
+            build_session_rows(&store, "", None, &HashSet::new()).expect("initial rows");
+        assert!(initial_rows.iter().any(|row| matches!(
+            row,
+            SessionTreeRow::Session { profile, depth: 0 } if profile.id == item_id
+        )));
+
+        // Move into nested folder "Prod/API" (depth 2)
+        store
+            .move_session(item_id, "Prod/API")
+            .expect("move to folder");
+        let moved_rows = build_session_rows(&store, "", None, &HashSet::new()).expect("moved rows");
+        assert!(moved_rows.iter().any(|row| matches!(
+            row,
+            SessionTreeRow::Session { profile, depth: 2 } if profile.id == item_id
+        )));
+
+        // Move back to root ("") -> depth 0
+        store.move_session(item_id, "").expect("move to root");
+        let root_rows = build_session_rows(&store, "", None, &HashSet::new()).expect("root rows");
+        assert!(root_rows.iter().any(|row| matches!(
+            row,
+            SessionTreeRow::Session { profile, depth: 0 } if profile.id == item_id
+        )));
     }
 }

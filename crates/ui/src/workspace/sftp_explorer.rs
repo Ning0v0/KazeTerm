@@ -1,7 +1,7 @@
 //! Live Left-dock SFTP Explorer panel and per-session [`ActiveSftpContext`] cache.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,25 +12,64 @@ use core_types::{
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Global, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    Focusable, Global, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
         input::{Input, InputEvent, InputState},
     },
-    div, px,
+    div, px, rgb,
 };
 use term_engine::TerminalEngine;
 
 use crate::terminal_view::tokio_handle;
-use crate::theme::AppSettingsStore;
+use crate::theme::{
+    AppSettingsStore, DIRECTION_A_ACCENT, DIRECTION_A_DEV, DIRECTION_A_MUTED, DIRECTION_A_PROD,
+    DIRECTION_A_STAGING, DIRECTION_A_TEXT,
+};
 use crate::workspace::layout::PANEL_SFTP;
 use crate::workspace::remote_edit::{
     RemoteEditManager, RemoteEditSnapshot, RemoteEditStatus, WorkspaceRemoteEditHandle,
 };
 use crate::workspace::transfer_manager::{TransferManager, WorkspaceTransferHandle};
+
+/// Map an [`SftpEntry`] to its Lucide [`IconName`] and Direction A semantic accent color.
+pub fn sftp_entry_icon(entry: &SftpEntry) -> (IconName, Hsla) {
+    match entry.file_type {
+        SftpFileType::Directory => (IconName::Folder, rgb(DIRECTION_A_STAGING).into()),
+        SftpFileType::Symlink => (IconName::FileSymlink, rgb(DIRECTION_A_ACCENT).into()),
+        SftpFileType::File => {
+            let ext = Path::new(&entry.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some(
+                    "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "go" | "c" | "h" | "cpp" | "cc"
+                    | "hpp" | "sh" | "bash" | "zsh" | "lua" | "rb" | "java" | "kt" | "swift"
+                    | "php" | "sql" | "css" | "scss" | "html" | "vue" | "svelte",
+                ) => (IconName::FileCode, rgb(DIRECTION_A_ACCENT).into()),
+                Some("json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" | "xml" | "env") => {
+                    (IconName::FileCog, rgb(DIRECTION_A_STAGING).into())
+                }
+                Some("zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst") => {
+                    (IconName::FileArchive, rgb(DIRECTION_A_PROD).into())
+                }
+                Some("png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico") => {
+                    (IconName::FileImage, rgb(DIRECTION_A_DEV).into())
+                }
+                Some("md" | "markdown" | "txt" | "log" | "pdf" | "csv" | "rst") => {
+                    (IconName::FileText, rgb(DIRECTION_A_TEXT).into())
+                }
+                _ => (IconName::File, rgb(DIRECTION_A_MUTED).into()),
+            }
+        }
+        SftpFileType::Other => (IconName::File, rgb(DIRECTION_A_MUTED).into()),
+    }
+}
 
 const SFTP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1753,12 +1792,7 @@ impl Render for SftpExplorerPanel {
                 } else {
                     for (idx, entry) in self.entries.iter().enumerate() {
                         let selected = self.selected_path.as_deref() == Some(entry.path.as_str());
-                        let type_badge = match entry.file_type {
-                            SftpFileType::Directory => "DIR",
-                            SftpFileType::File => "FILE",
-                            SftpFileType::Symlink => "LINK",
-                            SftpFileType::Other => "OTHER",
-                        };
+                        let (entry_icon, icon_color) = sftp_entry_icon(entry);
                         let meta_line = format!(
                             "{}  |  {}  |  {}",
                             if entry.file_type == SftpFileType::Directory {
@@ -1805,12 +1839,19 @@ impl Render for SftpExplorerPanel {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(6.0))
+                                        .min_w_0()
                                         .child(
-                                            div().text_xs().text_color(accent_fg).child(type_badge),
+                                            Icon::new(entry_icon)
+                                                .size(px(14.0))
+                                                .text_color(icon_color),
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .truncate()
                                                 .text_xs()
                                                 .text_color(fg)
                                                 .child(entry.name.clone()),
@@ -2051,5 +2092,68 @@ mod tests {
         .await
         .expect("reconnected open_sftp triggered");
         assert_eq!(transport_impl.opens.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn sftp_entry_icon_maps_directories_symlinks_and_file_extensions() {
+        let make = |name: &str, file_type: SftpFileType| SftpEntry {
+            name: name.to_owned(),
+            path: format!("/{name}"),
+            file_type,
+            size: 0,
+            permissions: None,
+            modified_unix: None,
+            uid: None,
+            gid: None,
+        };
+
+        assert_eq!(
+            sftp_entry_icon(&make("etc", SftpFileType::Directory)),
+            (IconName::Folder, rgb(DIRECTION_A_STAGING).into())
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("current", SftpFileType::Symlink)),
+            (IconName::FileSymlink, rgb(DIRECTION_A_ACCENT).into())
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("main.rs", SftpFileType::File)).0,
+            IconName::FileCode
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("deploy.sh", SftpFileType::File)).0,
+            IconName::FileCode
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("Cargo.toml", SftpFileType::File)).0,
+            IconName::FileCog
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("config.YAML", SftpFileType::File)).0,
+            IconName::FileCog
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("backup.tar.gz", SftpFileType::File)).0,
+            IconName::FileArchive
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("logo.svg", SftpFileType::File)).0,
+            IconName::FileImage
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("README.md", SftpFileType::File)).0,
+            IconName::FileText
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("syslog.log", SftpFileType::File)).0,
+            IconName::FileText
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("Makefile", SftpFileType::File)),
+            (IconName::File, rgb(DIRECTION_A_MUTED).into())
+        );
+        assert_eq!(
+            sftp_entry_icon(&make("socket", SftpFileType::Other)),
+            (IconName::File, rgb(DIRECTION_A_MUTED).into())
+        );
     }
 }
