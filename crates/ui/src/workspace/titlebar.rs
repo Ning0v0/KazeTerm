@@ -254,15 +254,11 @@ pub fn render_workspace_titlebar(
         )
         .child(sep())
         .child(
-            icon_button(
-                "titlebar-reset-layout",
-                IconName::RotateCcw,
-                "Reset Layout",
-                false,
-            )
-            .on_click(cx.listener(|this, _ev, window, cx| {
-                this.reset_layout(window, cx);
-            })),
+            icon_button("titlebar-settings", IconName::Settings, "Settings", false).on_click(
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_command_palette(PaletteMode::Settings, window, cx);
+                }),
+            ),
         );
 
     TitleBar::new()

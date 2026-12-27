@@ -210,6 +210,57 @@ impl HighlightEngine {
         self.rules.iter().map(|r| r.config.clone()).collect()
     }
 
+    /// Return `true` when no highlight rules are currently registered.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Return the number of registered highlight rules.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Remove all registered highlight rules.
+    pub fn clear_rules(&mut self) {
+        self.rules.clear();
+    }
+
+    /// Compile and register a literal keyword or regex rule with case-sensitivity control.
+    pub fn add_keyword_rule(
+        &mut self,
+        id: impl Into<String>,
+        query: &str,
+        is_regex: bool,
+        case_sensitive: bool,
+        style: HighlightStyle,
+    ) -> Result<(), HighlightError> {
+        let id = id.into();
+        if query.is_empty() {
+            return Err(HighlightError {
+                rule_id: id,
+                pattern: String::new(),
+                message: "highlight query cannot be empty".to_owned(),
+            });
+        }
+        let body = if is_regex {
+            query.to_owned()
+        } else {
+            regex::escape(query)
+        };
+        let pattern = if case_sensitive {
+            body
+        } else {
+            format!("(?i){body}")
+        };
+        self.add_rule(HighlightRuleConfig {
+            id,
+            name: query.to_owned(),
+            pattern,
+            style,
+            enabled: true,
+        })
+    }
+
     /// Compile and insert (or replace by `id`) a Regex highlight rule without panicking on bad syntax.
     pub fn add_rule(&mut self, config: HighlightRuleConfig) -> Result<(), HighlightError> {
         if config.id.trim().is_empty() {
@@ -495,5 +546,65 @@ mod tests {
             styles[49].and_then(|s| s.fg),
             Some(HighlightRgb::new(88, 166, 255))
         );
+    }
+
+    #[test]
+    fn keyword_rule_supports_literal_escape_case_sensitivity_regex_and_clear() {
+        let mut engine = HighlightEngine::empty();
+        assert!(engine.is_empty());
+        assert_eq!(engine.rule_count(), 0);
+
+        let style = HighlightStyle {
+            fg: Some(HighlightRgb::new(255, 220, 100)),
+            bg: Some(HighlightRgba::new(255, 220, 100, 64)),
+            bold: true,
+        };
+
+        // Literal mode must escape regex metacharacters (`10.0.0.1` must not match `10X0X0X1`).
+        engine
+            .add_keyword_rule("kw.ip", "10.0.0.1", false, false, style)
+            .expect("literal ip rule");
+        assert!(!engine.is_empty());
+        assert_eq!(engine.rule_count(), 1);
+        let row = snap_row_for("10X0X0X1 10.0.0.1 foo FOO", 40);
+        let ip_spans = engine.match_row(&row);
+        assert_eq!(ip_spans.len(), 1);
+        assert_eq!((ip_spans[0].start_col, ip_spans[0].end_col), (9, 17));
+
+        // Case-insensitive literal matches both `foo` and `FOO`.
+        engine
+            .add_keyword_rule("kw.foo.ci", "foo", false, false, style)
+            .expect("ci foo rule");
+        let ci_spans: Vec<_> = engine
+            .match_row(&row)
+            .into_iter()
+            .filter(|s| s.start_col >= 18)
+            .collect();
+        assert_eq!(ci_spans.len(), 2);
+
+        // Case-sensitive literal matches only exact case `FOO`.
+        assert!(engine.remove_rule("kw.foo.ci"));
+        engine
+            .add_keyword_rule("kw.foo.cs", "FOO", false, true, style)
+            .expect("cs FOO rule");
+        let cs_spans: Vec<_> = engine
+            .match_row(&row)
+            .into_iter()
+            .filter(|s| s.start_col >= 18)
+            .collect();
+        assert_eq!(cs_spans.len(), 1);
+        assert_eq!((cs_spans[0].start_col, cs_spans[0].end_col), (22, 25));
+
+        // Invalid regex returns Err safely without modifying existing rules.
+        assert!(
+            engine
+                .add_keyword_rule("kw.bad", "[unclosed", true, false, style)
+                .is_err()
+        );
+        assert_eq!(engine.rule_count(), 2);
+
+        engine.clear_rules();
+        assert!(engine.is_empty());
+        assert!(engine.match_row(&row).is_empty());
     }
 }

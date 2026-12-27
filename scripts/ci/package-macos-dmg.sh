@@ -20,7 +20,7 @@ fi
 version="${release_tag#v}"
 version="${version%%-*}"
 if [ -z "$version" ]; then
-  version="0.1.1"
+  version="0.1.2"
 fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

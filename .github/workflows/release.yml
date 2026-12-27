@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.1)"
+        description: "Release tag to build and publish (e.g. v0.1.2)"
         required: true
         type: string
 
@@ -183,7 +183,7 @@ jobs:
 
           $rawVer = ($env:RELEASE_TAG -replace '^v', '') -replace '-.*$', ''
           if ([string]::IsNullOrWhiteSpace($rawVer)) {
-            $rawVer = "0.1.1"
+            $rawVer = "0.1.2"
           }
           $msiName = "KazeTerm-$($env:RELEASE_TAG)-${{ matrix.package }}.msi"
           wix build `
@@ -418,7 +418,14 @@ jobs:
 
             100% pure-Rust, GPU-accelerated cross-platform terminal and SSH/SFTP/Serial/Telnet workspace manager powered by GPUI (zero WebView, zero C/C++ crypto or SSH dependencies).
 
-            ### Highlights (M0–M6)
+            ### Highlights (v0.1.2)
+            - **Windows**: Suppressed stray `cmd` console windows on app launch (`windows_subsystem = "windows"`) and remote file open (`CREATE_NO_WINDOW`).
+            - **Tab & Session Ergonomics**: Local Shell tab numbering resets to the lowest unused index; Session **Duplicate** opens a second live SSH/shell tab with isolated runtime IDs (while **Clone Profile** copies the Vault entry).
+            - **SFTP & Live Edit**: Restored full Lucide icon catalog (`AllAssets`) fixing `Upload` button alignment; moved file actions (`Open`/`Edit`, `Download`, `Rename`, `Chmod`, `Delete`) to right-click context menus (double-click to edit); fixed macOS live editor launch via `/usr/bin/open -t` with TextEdit fallback and error reporting.
+            - **Autocomplete, Settings & Shell Line Numbers**: Fixed autocomplete popup overlapping command lines and lingering on exact matches (`apt install`); replaced titlebar `Reset Layout` with **Settings** (`Cmd+,` / `Ctrl+,`); added optional persisted **Show Shell Line Numbers** gutter.
+            - **Per-Shell Highlight (`Shell HL`)**: Ephemeral keyword/regex highlighting evaluated live on every frame across primary and alternate screen views (`less`, `top`, `watch`, flashing logs) and cleared automatically when the tab closes.
+
+            ### Core Capabilities (M0–M6)
             - **Core & Security**: `redb` + Argon2id + AES-GCM encrypted Vault (with `Zeroize` secret hygiene & idle auto-lock), TOFU `known_hosts`, and OpenSSH / PuTTY / Xshell session importers.
             - **Protocols**: Native PTY (`portable-pty`), pure-Rust `russh` SSH2 (password, Ed25519/RSA/ECDSA, Agent forwarding, 2FA keyboard-interactive, ProxyJump, L/R/SOCKS5 port forwarding, auto-reconnect), Serial, Telnet (IAC + NAWS + TTYPE), and Zmodem (`rz`/`sz`) transfers.
             - **Workspace & Productivity**: GPUI 5-zone IDE dock layout (`Dark` / `Light` / `Dracula` / `OneDark` Direction A), multiplexed `russh-sftp` explorer + Transfer Queue + live edit upload-on-save, OSC 7 CWD follow + prompt fallback, OSC 133 History Outline + output folding, Expect login automation, plain-text / Asciinema v2 `.cast` recording, autocomplete/snippets, remote metrics sparklines, broadcast Sender, and Regex keyword highlighting.

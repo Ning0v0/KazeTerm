@@ -274,6 +274,14 @@ pub fn coalesce_row_backgrounds_for_line(
     coalesce_row_backgrounds_with_highlights(cells, grid_line, selection, &[], palette)
 }
 
+/// Layered highlight entry distinguishing global built-ins from user per-shell highlights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayeredCellHighlight {
+    pub style: HighlightStyle,
+    /// When `true` (per-shell user highlight), overrides even non-default ANSI cell backgrounds.
+    pub force_override: bool,
+}
+
 /// Merge horizontally adjacent background quads including optional keyword highlight tints.
 ///
 /// Explicit text selection always takes visual precedence over keyword highlight backgrounds.
@@ -282,6 +290,27 @@ pub fn coalesce_row_backgrounds_with_highlights(
     grid_line: Option<i32>,
     selection: Option<SelectionBounds>,
     row_highlights: &[Option<HighlightStyle>],
+    palette: &TerminalPalette,
+) -> Vec<BackgroundRun> {
+    let layered: Vec<Option<LayeredCellHighlight>> = row_highlights
+        .iter()
+        .map(|entry| {
+            entry.map(|style| LayeredCellHighlight {
+                style,
+                force_override: false,
+            })
+        })
+        .collect();
+    coalesce_row_backgrounds_with_layered_highlights(cells, grid_line, selection, &layered, palette)
+}
+
+/// Merge horizontally adjacent background quads with priority:
+/// Selection > per-shell user highlight (`force_override`) > ANSI cell bg > global highlight.
+pub fn coalesce_row_backgrounds_with_layered_highlights(
+    cells: &[SnapshotCell],
+    grid_line: Option<i32>,
+    selection: Option<SelectionBounds>,
+    row_highlights: &[Option<LayeredCellHighlight>],
     palette: &TerminalPalette,
 ) -> Vec<BackgroundRun> {
     let mut runs: Vec<BackgroundRun> = Vec::new();
@@ -294,11 +323,9 @@ pub fn coalesce_row_backgrounds_with_highlights(
         };
         let (_, mut bg) = palette.effective_colors(cell, selected);
         if !selected
-            && bg == palette.background
-            && let Some(rgba) = row_highlights
-                .get(col)
-                .and_then(|entry| entry.as_ref())
-                .and_then(|style| style.bg)
+            && let Some(Some(layered)) = row_highlights.get(col)
+            && let Some(rgba) = layered.style.bg
+            && (layered.force_override || bg == palette.background)
         {
             bg = rgba_bytes(rgba.r, rgba.g, rgba.b, rgba.a);
         }
@@ -454,12 +481,12 @@ mod tests {
             ]
         );
 
-        let hl_style = Some(HighlightStyle {
+        let hl_style = HighlightStyle {
             fg: Some(term_engine::HighlightRgb::new(248, 81, 73)),
             bg: Some(term_engine::HighlightRgba::new(248, 81, 73, 42)),
             bold: true,
-        });
-        let hl_row = vec![hl_style, None, None, None, hl_style, None];
+        };
+        let hl_row = vec![Some(hl_style), None, None, None, Some(hl_style), None];
         let hl_runs = coalesce_row_backgrounds_with_highlights(
             &row_cells,
             Some(0),
@@ -475,5 +502,44 @@ mod tests {
             hl_runs.last().expect("selection run").color,
             palette.selection_bg
         );
+
+        // Layered priority: Selection > per-shell force_override > ANSI bg > global built-in.
+        let shell_style = HighlightStyle {
+            fg: Some(term_engine::HighlightRgb::new(255, 220, 80)),
+            bg: Some(term_engine::HighlightRgba::new(255, 220, 80, 96)),
+            bold: true,
+        };
+        let layered = vec![
+            Some(LayeredCellHighlight {
+                style: hl_style,
+                force_override: false,
+            }), // col 0: default bg -> global tint applies
+            Some(LayeredCellHighlight {
+                style: shell_style,
+                force_override: true,
+            }), // col 1: ANSI red bg -> per-shell force_override wins
+            Some(LayeredCellHighlight {
+                style: hl_style,
+                force_override: false,
+            }), // col 2: ANSI red bg -> ANSI bg wins over global built-in
+            None, // col 3: inverse green bg
+            Some(LayeredCellHighlight {
+                style: shell_style,
+                force_override: true,
+            }), // col 4: selected -> selection_bg wins over per-shell
+            None, // col 5: selected
+        ];
+        let layered_runs = coalesce_row_backgrounds_with_layered_highlights(
+            &row_cells,
+            Some(0),
+            selection,
+            &layered,
+            &palette,
+        );
+        assert_eq!(layered_runs[0].color, rgba_bytes(248, 81, 73, 42));
+        assert_eq!(layered_runs[1].color, rgba_bytes(255, 220, 80, 96));
+        assert_eq!(layered_runs[2].color, rgb_bytes(200, 10, 20));
+        assert_eq!(layered_runs[3].color, rgb_bytes(10, 200, 20));
+        assert_eq!(layered_runs[4].color, palette.selection_bg);
     }
 }

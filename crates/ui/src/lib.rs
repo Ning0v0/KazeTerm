@@ -16,24 +16,27 @@ pub use app::{
 pub use keybindings::{
     ActiveKeybindings, CloseActiveTab, CommandId, CycleTabColor, CycleTheme, FocusSessionSearch,
     KEYBINDINGS_SCHEMA_VERSION, KeybindingConfig, KeybindingConflict, KeybindingError,
-    KeybindingStore, LockVault, NewLocalTab, OpenCommandPalette, OpenKeybindings, ResetLayout,
-    SplitDown, SplitRight, ToggleBottomDock, ToggleLeftDock, ToggleRightDock, active_keybindings,
-    bind_workspace_keys, display_shortcut,
+    KeybindingStore, LockVault, NewLocalTab, OpenCommandPalette, OpenKeybindings, OpenSettings,
+    ResetLayout, SplitDown, SplitRight, ToggleBottomDock, ToggleLeftDock, ToggleRightDock,
+    ToggleShellHighlight, active_keybindings, bind_workspace_keys, display_shortcut,
 };
 pub use prompt_tracker::{
     AcceptDelta, AutocompletePopupState, PromptInputTracker, PromptTrackerOutcome,
     compute_accept_delta, is_sensitive_prompt_line,
 };
 pub use terminal_palette::{
-    BackgroundRun, TerminalPalette, coalesce_row_backgrounds, coalesce_row_backgrounds_for_line,
-    coalesce_row_backgrounds_with_highlights, rgba_bytes,
+    BackgroundRun, LayeredCellHighlight, TerminalPalette, coalesce_row_backgrounds,
+    coalesce_row_backgrounds_for_line, coalesce_row_backgrounds_with_highlights,
+    coalesce_row_backgrounds_with_layered_highlights, rgba_bytes,
 };
 pub use terminal_view::{
-    TerminalFontConfig, TerminalView, encode_injected_command, spawn_session_pump,
+    AutocompletePopupPlacement, TerminalFontConfig, TerminalView,
+    compute_autocomplete_popup_placement, compute_line_number_gutter_width,
+    encode_injected_command, format_viewport_line_number, spawn_session_pump,
 };
 pub use theme::{
-    ActiveAppTheme, AppSettings, AppSettingsStore, AppThemeSpec, ThemeId, active_theme_id,
-    apply_theme,
+    ActiveAppTheme, AppSettings, AppSettingsStore, AppThemeSpec, TerminalDisplaySettings, ThemeId,
+    active_theme_id, apply_theme,
 };
 pub use workspace::{
     CommandPaletteOverlay, ImportSource, PaletteEntry, PaletteEntryKind, PaletteMode,

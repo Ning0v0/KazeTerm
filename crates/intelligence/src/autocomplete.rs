@@ -640,7 +640,11 @@ fn score_ascii_bytes<const ALREADY_LOWER: bool>(query_lower: &[u8], target: &[u8
         }
     }
 
-    score_ordered_subsequence::<ALREADY_LOWER>(query_lower, target)
+    if !query_lower.contains(&b' ') && target.len() <= query_lower.len().saturating_mul(4).max(24) {
+        score_ordered_subsequence::<ALREADY_LOWER>(query_lower, target)
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -868,6 +872,31 @@ mod tests {
             elapsed < std::time::Duration::from_millis(5),
             "autocomplete over 10,000 history + dictionary took {:?} (>= 5ms)",
             elapsed
+        );
+    }
+
+    #[test]
+    fn multi_word_query_rejects_unrelated_long_history_subsequence() {
+        let store = Arc::new(HistoryStore::open_in_memory().expect("in-memory history"));
+        let now = 1_700_200_000u64;
+        store
+            .record(
+                HistoryRecordRequest::new(
+                    "TOKEN=$(sed -n 's/^dns_cloudflare_api_token *= *//p' /etc/letsencrypt/cf.ini)",
+                )
+                .with_executed_at(now),
+            )
+            .expect("record token cmd");
+
+        let engine = AutocompleteEngine::new(store);
+        let hits = engine.complete_at("apt install", 11, 8, now);
+        assert!(
+            hits.iter().all(|c| !c.text.starts_with("TOKEN=")),
+            "unrelated TOKEN= command should not match 'apt install': {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|c| c.text == "apt install"),
+            "dictionary should still match 'apt install': {hits:?}"
         );
     }
 }

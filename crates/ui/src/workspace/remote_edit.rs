@@ -43,30 +43,65 @@ pub trait LocalFileOpener: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemFileOpener;
 
+/// Return the ordered macOS `/usr/bin/open` command argument lists to launch a text editor.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_editor_fallback_commands(
+    path: &Path,
+) -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+    let p = path.as_os_str().to_os_string();
+    vec![
+        ("/usr/bin/open", vec!["-t".into(), p.clone()]),
+        ("/usr/bin/open", vec!["-e".into(), p]),
+    ]
+}
+
 impl LocalFileOpener for SystemFileOpener {
     fn open_file(&self, path: &Path) -> Result<(), String> {
         #[cfg(target_os = "macos")]
-        let mut cmd = {
-            let mut c = Command::new("open");
-            c.arg(path);
-            c
-        };
-        #[cfg(target_os = "windows")]
-        let mut cmd = {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "start", ""]).arg(path);
-            c
-        };
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let mut cmd = {
-            let mut c = Command::new("xdg-open");
-            c.arg(path);
-            c
-        };
+        {
+            let mut last_err = String::new();
+            for (prog, args) in macos_editor_fallback_commands(path) {
+                match Command::new(prog).args(&args).output() {
+                    Ok(output) if output.status.success() => return Ok(()),
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                        last_err = if stderr.is_empty() {
+                            format!("{prog} exited with status {}", output.status)
+                        } else {
+                            format!("{prog} failed: {stderr}")
+                        };
+                    }
+                    Err(err) => {
+                        last_err = format!("Failed to invoke {prog}: {err}");
+                    }
+                }
+            }
+            Err(format!(
+                "Failed to open editor for {}: {last_err}",
+                path.display()
+            ))
+        }
 
-        cmd.spawn()
-            .map(|_child| ())
-            .map_err(|err| format!("Failed to open editor for {}: {err}", path.display()))
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "start", ""]).arg(path);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn()
+                .map(|_child| ())
+                .map_err(|err| format!("Failed to open editor for {}: {err}", path.display()))
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(path);
+            cmd.spawn()
+                .map(|_child| ())
+                .map_err(|err| format!("Failed to open editor for {}: {err}", path.display()))
+        }
     }
 }
 
@@ -358,9 +393,30 @@ impl RemoteEditManager {
 
         if let Some((existing_id, local_path, is_error)) = existing_to_reopen {
             if !is_error {
-                if let Err(err) = self.opener.open_file(&local_path) {
-                    self.set_status(existing_id, RemoteEditStatus::Error(err));
-                }
+                let opener = Arc::clone(&self.opener);
+                let weak_mgr = Arc::downgrade(self);
+                self.runtime.spawn(async move {
+                    let res =
+                        tokio::task::spawn_blocking(move || opener.open_file(&local_path)).await;
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if let Some(mgr) = weak_mgr.upgrade() {
+                                mgr.set_status(existing_id, RemoteEditStatus::Error(err));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(mgr) = weak_mgr.upgrade() {
+                                mgr.set_status(
+                                    existing_id,
+                                    RemoteEditStatus::Error(format!(
+                                        "Editor launch task failed: {err}"
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                });
                 return existing_id;
             }
             self.stop_edit(existing_id);
@@ -1214,6 +1270,10 @@ mod tests {
         );
         assert_eq!(reopen_id, edit_id);
         assert_eq!(edit_mgr.snapshot_edits(Some(sid)).len(), 1);
+        let reopen_deadline = Instant::now() + Duration::from_secs(2);
+        while opener.calls().len() < 2 && Instant::now() < reopen_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         assert_eq!(opener.calls().len(), 2);
 
         // Give OS filesystem watcher a brief moment to finish stream startup before first save.
@@ -1264,5 +1324,28 @@ mod tests {
         assert!(edit_mgr.snapshot_edits(Some(sid)).is_empty());
         assert!(!snap.local_path.exists());
         assert!(!root.join(sid.to_string()).exists());
+    }
+
+    #[test]
+    fn macos_editor_fallback_uses_default_text_editor_then_textedit() {
+        let path = Path::new("/tmp/kazeterm/nginx.conf");
+        let cmds = macos_editor_fallback_commands(path);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].0, "/usr/bin/open");
+        assert_eq!(
+            cmds[0].1,
+            vec![
+                std::ffi::OsString::from("-t"),
+                std::ffi::OsString::from("/tmp/kazeterm/nginx.conf")
+            ]
+        );
+        assert_eq!(cmds[1].0, "/usr/bin/open");
+        assert_eq!(
+            cmds[1].1,
+            vec![
+                std::ffi::OsString::from("-e"),
+                std::ffi::OsString::from("/tmp/kazeterm/nginx.conf")
+            ]
+        );
     }
 }

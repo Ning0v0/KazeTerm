@@ -29,7 +29,9 @@ gpui_kit::actions!(
         CycleTheme,
         FocusSessionSearch,
         LockVault,
+        OpenSettings,
         OpenKeybindings,
+        ToggleShellHighlight,
     ]
 );
 
@@ -50,14 +52,16 @@ pub enum CommandId {
     CycleTheme,
     FocusSessionSearch,
     LockVault,
+    OpenSettings,
     OpenKeybindings,
+    ToggleShellHighlight,
     NewWindow,
     Quit,
 }
 
 impl CommandId {
     /// Complete ordered list of workspace commands exposed in the Command Palette & Keybindings Editor.
-    pub const ALL: [CommandId; 16] = [
+    pub const ALL: [CommandId; 18] = [
         CommandId::OpenCommandPalette,
         CommandId::NewLocalTab,
         CommandId::SplitRight,
@@ -71,7 +75,9 @@ impl CommandId {
         CommandId::CycleTheme,
         CommandId::FocusSessionSearch,
         CommandId::LockVault,
+        CommandId::OpenSettings,
         CommandId::OpenKeybindings,
+        CommandId::ToggleShellHighlight,
         CommandId::NewWindow,
         CommandId::Quit,
     ];
@@ -92,7 +98,9 @@ impl CommandId {
             Self::CycleTheme => "Cycle Application Theme",
             Self::FocusSessionSearch => "Focus Session Manager Search",
             Self::LockVault => "Lock Encrypted Vault",
+            Self::OpenSettings => "Preferences: Settings",
             Self::OpenKeybindings => "Preferences: Customize Keybindings",
+            Self::ToggleShellHighlight => "Shell Highlight: Toggle Keyword Bar",
             Self::NewWindow => "New Window",
             Self::Quit => "Quit KazeTerm",
         }
@@ -101,15 +109,18 @@ impl CommandId {
     /// Category badge shown beside the command inside the Command Palette.
     pub const fn category(self) -> &'static str {
         match self {
-            Self::OpenCommandPalette | Self::OpenKeybindings | Self::NewWindow | Self::Quit => {
-                "Workspace"
-            }
+            Self::OpenCommandPalette
+            | Self::OpenSettings
+            | Self::OpenKeybindings
+            | Self::NewWindow
+            | Self::Quit => "Workspace",
             Self::NewLocalTab | Self::SplitRight | Self::SplitDown | Self::CloseActiveTab => "Tab",
             Self::ToggleLeftDock
             | Self::ToggleRightDock
             | Self::ToggleBottomDock
             | Self::ResetLayout
-            | Self::FocusSessionSearch => "View",
+            | Self::FocusSessionSearch
+            | Self::ToggleShellHighlight => "View",
             Self::CycleTabColor | Self::CycleTheme => "Theme",
             Self::LockVault => "Vault",
         }
@@ -132,7 +143,9 @@ impl CommandId {
                 Self::CycleTheme => &["cmd-shift-l"],
                 Self::FocusSessionSearch => &["cmd-shift-f"],
                 Self::LockVault => &["cmd-alt-l"],
-                Self::OpenKeybindings => &["cmd-,"],
+                Self::OpenSettings => &["cmd-,"],
+                Self::OpenKeybindings => &["cmd-alt-k"],
+                Self::ToggleShellHighlight => &["cmd-shift-h"],
                 Self::NewWindow => &["cmd-n"],
                 Self::Quit => &["cmd-q"],
             }
@@ -151,7 +164,9 @@ impl CommandId {
                 Self::CycleTheme => &["ctrl-shift-l"],
                 Self::FocusSessionSearch => &["ctrl-shift-f"],
                 Self::LockVault => &["ctrl-alt-l"],
-                Self::OpenKeybindings => &["ctrl-,"],
+                Self::OpenSettings => &["ctrl-,"],
+                Self::OpenKeybindings => &["ctrl-alt-k"],
+                Self::ToggleShellHighlight => &["ctrl-shift-h"],
                 Self::NewWindow => &["ctrl-shift-n"],
                 Self::Quit => &["ctrl-q"],
             }
@@ -174,7 +189,9 @@ impl CommandId {
             Self::CycleTheme => Box::new(CycleTheme),
             Self::FocusSessionSearch => Box::new(FocusSessionSearch),
             Self::LockVault => Box::new(LockVault),
+            Self::OpenSettings => Box::new(OpenSettings),
             Self::OpenKeybindings => Box::new(OpenKeybindings),
+            Self::ToggleShellHighlight => Box::new(ToggleShellHighlight),
             Self::NewWindow => Box::new(NewWindow),
             Self::Quit => Box::new(Quit),
         }

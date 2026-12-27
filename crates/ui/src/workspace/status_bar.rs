@@ -153,6 +153,7 @@ pub struct StatusBarSnapshot {
     pub bottom_open: bool,
     pub autocomplete_enabled: bool,
     pub keyword_highlighting_enabled: bool,
+    pub session_highlight_count: usize,
     pub recording_format: Option<RecordingFormat>,
     pub zmodem_progress: Option<ZmodemProgress>,
     pub remote_metrics: Option<RemoteMetricsSummary>,
@@ -391,6 +392,38 @@ pub fn render_status_bar(
                 this.toggle_keyword_highlighting(cx);
             })),
         )
+        .child({
+            let shell_hl_active = snapshot.session_highlight_count > 0;
+            let shell_hl_label = if shell_hl_active {
+                format!("Shell HL · {}", snapshot.session_highlight_count)
+            } else {
+                "Shell HL".to_owned()
+            };
+            div()
+                .id("statusbar-shell-highlight-toggle")
+                .cursor_pointer()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(RADIUS_INPUT))
+                .border_1()
+                .border_color(if shell_hl_active { accent_fg } else { border })
+                .bg(elevated)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_xs()
+                .text_color(foreground)
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.toggle_active_shell_highlight_bar(window, cx);
+                }))
+                .child(div().size(px(6.0)).rounded_full().bg(if shell_hl_active {
+                    accent_fg
+                } else {
+                    muted_fg
+                }))
+                .child(shell_hl_label)
+        })
         .child({
             let is_recording = snapshot.recording_format.is_some();
             let rec_label = match snapshot.recording_format {

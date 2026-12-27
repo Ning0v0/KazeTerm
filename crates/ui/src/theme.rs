@@ -328,6 +328,14 @@ const fn default_vault_auto_lock_secs() -> u64 {
     DEFAULT_VAULT_AUTO_LOCK_SECS
 }
 
+/// GPUI global controlling live terminal display options read dynamically on repaint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerminalDisplaySettings {
+    pub show_line_numbers: bool,
+}
+
+impl Global for TerminalDisplaySettings {}
+
 /// Persistent user preferences stored in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -339,6 +347,8 @@ pub struct AppSettings {
     pub autocomplete_enabled: bool,
     #[serde(default = "default_true")]
     pub keyword_highlighting_enabled: bool,
+    #[serde(default)]
+    pub show_line_numbers: bool,
     #[serde(default = "default_vault_auto_lock_secs")]
     pub vault_auto_lock_secs: u64,
 }
@@ -350,6 +360,7 @@ impl Default for AppSettings {
             sftp_follow_cwd: true,
             autocomplete_enabled: true,
             keyword_highlighting_enabled: true,
+            show_line_numbers: false,
             vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
         }
     }
@@ -503,6 +514,7 @@ mod tests {
                 sftp_follow_cwd: theme != ThemeId::Dark,
                 autocomplete_enabled: theme != ThemeId::Light,
                 keyword_highlighting_enabled: theme != ThemeId::Dracula,
+                show_line_numbers: theme == ThemeId::OneDark,
                 vault_auto_lock_secs: 600,
             };
             store.save(&settings).expect("save settings");
@@ -518,6 +530,7 @@ mod tests {
                 sftp_follow_cwd: true,
                 autocomplete_enabled: true,
                 keyword_highlighting_enabled: true,
+                show_line_numbers: false,
                 vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
             })
         );

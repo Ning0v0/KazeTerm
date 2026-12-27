@@ -642,6 +642,8 @@ fn build_session_action_menu(
     let edit_profile = profile.clone();
     let dup_panel = panel.clone();
     let dup_id = profile.id;
+    let clone_panel = panel.clone();
+    let clone_id = profile.id;
     let move_panel = panel.clone();
     let move_id = profile.id;
     let move_name = profile.name.clone();
@@ -657,6 +659,15 @@ fn build_session_action_menu(
         },
     ))
     .item(
+        PopupMenuItem::new("Duplicate")
+            .icon(IconName::Copy)
+            .on_click(move |_ev, window, cx| {
+                dup_panel.update(cx, |p, cx| {
+                    p.launch_session(dup_id, window, cx);
+                });
+            }),
+    )
+    .item(
         PopupMenuItem::new("Edit Session")
             .icon(IconName::Pencil)
             .on_click(move |_ev, window, cx| {
@@ -666,11 +677,11 @@ fn build_session_action_menu(
             }),
     )
     .item(
-        PopupMenuItem::new("Duplicate")
-            .icon(IconName::Copy)
+        PopupMenuItem::new("Clone Profile")
+            .icon(IconName::Files)
             .on_click(move |_ev, _window, cx| {
-                dup_panel.update(cx, |p, cx| {
-                    p.clone_session(dup_id, cx);
+                clone_panel.update(cx, |p, cx| {
+                    p.clone_session(clone_id, cx);
                 });
             }),
     )

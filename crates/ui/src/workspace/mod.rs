@@ -24,7 +24,7 @@ use std::time::Duration;
 use core_types::{
     Bytes, COMMON_SERIAL_BAUD_RATES, ExpectRule, ProtocolKind, RecordingFormat, SerialDataBits,
     SerialFlowControl, SerialParity, SerialStopBits, SessionId, SessionTransport, TabColor,
-    TerminalSize, ZmodemProgress,
+    TerminalSize, ZmodemProgress, new_session_id,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::{
@@ -59,7 +59,7 @@ use self::layout::{
 };
 use self::panels::{
     RetryTarget, TAB_COLOR_BLUE, TerminalPanel, TerminalPanelEvent, into_dock_panel,
-    next_tab_color, register_workspace_panels, tab_color_to_hsla,
+    next_available_local_shell_title, next_tab_color, register_workspace_panels, tab_color_to_hsla,
 };
 use self::remote_edit::{RemoteEditManager, WorkspaceRemoteEditHandle};
 use self::sender_panel::{BroadcastTargetInfo, SendTarget, resolve_broadcast_targets};
@@ -77,13 +77,14 @@ use self::titlebar::{TitleBarState, render_workspace_titlebar};
 use self::transfer_manager::{TransferManager, WorkspaceTransferHandle};
 pub use crate::keybindings::{
     CloseActiveTab, CycleTabColor, CycleTheme, FocusSessionSearch, LockVault, NewLocalTab,
-    OpenCommandPalette, OpenKeybindings, ResetLayout, SplitDown, SplitRight, ToggleBottomDock,
-    ToggleLeftDock, ToggleRightDock,
+    OpenCommandPalette, OpenKeybindings, OpenSettings, ResetLayout, SplitDown, SplitRight,
+    ToggleBottomDock, ToggleLeftDock, ToggleRightDock, ToggleShellHighlight,
 };
 use crate::keybindings::{CommandId, KeybindingStore, active_keybindings, bind_workspace_keys};
 use crate::terminal_view::tokio_handle;
 use crate::theme::{
-    AppSettings, AppSettingsStore, RADIUS_INPUT, RADIUS_MODAL, ThemeId, apply_theme,
+    AppSettings, AppSettingsStore, RADIUS_INPUT, RADIUS_MODAL, TerminalDisplaySettings, ThemeId,
+    apply_theme,
 };
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -95,6 +96,7 @@ type StatusBarSignature = (
     Option<SessionId>,
     u64,
     Option<String>,
+    usize,
     usize,
     Option<RecordingFormat>,
     Option<(String, u64)>,
@@ -151,6 +153,9 @@ impl WorkspaceView {
         let settings = settings_store.load_or_default();
         let active_theme = settings.theme;
         apply_theme(active_theme, cx);
+        cx.set_global(TerminalDisplaySettings {
+            show_line_numbers: settings.show_line_numbers,
+        });
 
         let keybinding_store = KeybindingStore::default_location();
         let keybindings = keybinding_store.load_or_default();
@@ -233,7 +238,8 @@ impl WorkspaceView {
         // Guarantee at least one live terminal in Center even if an older layout removed all tabs.
         let center_empty = dock_area.read(cx).is_empty(DockPlacement::Center, cx);
         if center_empty {
-            let panel = cx.new(|cx| TerminalPanel::spawn_local(None, cx));
+            let panel =
+                cx.new(|cx| TerminalPanel::spawn_local(Some("Local Shell 1".to_owned()), cx));
             dock_area.update(cx, |area, cx| {
                 area.add_panel_view(
                     into_dock_panel(panel),
@@ -321,6 +327,16 @@ impl WorkspaceView {
                 TerminalPanelEvent::RetryRequested => {
                     this.retry_terminal_panel(panel.clone(), window, cx);
                 }
+                TerminalPanelEvent::DuplicateRequested => {
+                    match panel.read(cx).retry_target().cloned() {
+                        Some(RetryTarget::SavedSession(profile_id)) => {
+                            let _ = this.launch_session(profile_id, window, cx);
+                        }
+                        Some(RetryTarget::LocalPty) | None => {
+                            this.new_local_terminal(window, cx);
+                        }
+                    }
+                }
                 TerminalPanelEvent::EditSessionRequested(session_id) => {
                     this.open_session_editor_for(*session_id, window, cx);
                 }
@@ -335,9 +351,19 @@ impl WorkspaceView {
         }
     }
 
+    fn next_local_shell_title(&self, cx: &App) -> String {
+        let titles: Vec<String> = self
+            .center_terminals(cx)
+            .into_iter()
+            .map(|p| p.read(cx).title_text().to_string())
+            .collect();
+        next_available_local_shell_title(&titles)
+    }
+
     /// Spawn a new live local PTY [`TerminalPanel`] tab in the Center dock and focus it.
     pub fn new_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = cx.new(|cx| TerminalPanel::spawn_local(None, cx));
+        let title = self.next_local_shell_title(cx);
+        let panel = cx.new(|cx| TerminalPanel::spawn_local(Some(title), cx));
         self.subscribe_terminal_panel(&panel, window, cx);
         let focus = panel.read(cx).terminal_focus_handle(cx);
         self.dock_area.update(cx, |area, cx| {
@@ -376,7 +402,7 @@ impl WorkspaceView {
                     resolve_expect_rules(store, &profile).map_err(|err| err.to_string())?;
                 let panel = cx.new(|cx| {
                     TerminalPanel::spawn_local_for_session_with_expect(
-                        profile.id,
+                        new_session_id(),
                         Some(profile.name),
                         profile.tab_color,
                         expect_rules,
@@ -915,7 +941,8 @@ impl WorkspaceView {
                 .and_then(|tree| tree.find_panel_node(pid))
         });
 
-        let new_panel = cx.new(|cx| TerminalPanel::spawn_local(None, cx));
+        let title = self.next_local_shell_title(cx);
+        let new_panel = cx.new(|cx| TerminalPanel::spawn_local(Some(title), cx));
         self.subscribe_terminal_panel(&new_panel, window, cx);
         let new_panel_id = PanelId::from(new_panel.entity_id());
         let focus = new_panel.read(cx).terminal_focus_handle(cx);
@@ -967,14 +994,59 @@ impl WorkspaceView {
         self.active_theme = theme_id;
         apply_theme(theme_id, cx);
         let existing = self.settings_store.load_or_default();
+        let show_line_numbers = cx
+            .try_global::<TerminalDisplaySettings>()
+            .map(|s| s.show_line_numbers)
+            .unwrap_or(existing.show_line_numbers);
         let _ = self.settings_store.save(&AppSettings {
             theme: theme_id,
             sftp_follow_cwd: self.sftp_ctx.follow_cwd(),
             autocomplete_enabled: self.intelligence.autocomplete_enabled(),
             keyword_highlighting_enabled: self.keyword_highlighting_enabled(),
+            show_line_numbers,
             vault_auto_lock_secs: existing.vault_auto_lock_secs,
         });
         cx.notify();
+    }
+
+    /// Update the persisted shell line-number gutter display setting and repaint terminals.
+    pub fn set_show_line_numbers(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        cx.set_global(TerminalDisplaySettings {
+            show_line_numbers: enabled,
+        });
+        let mut settings = self.settings_store.load_or_default();
+        settings.show_line_numbers = enabled;
+        let _ = self.settings_store.save(&settings);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Return whether autocomplete suggestions are currently enabled.
+    pub fn autocomplete_enabled(&self) -> bool {
+        self.intelligence.autocomplete_enabled()
+    }
+
+    /// Return whether SFTP Explorer auto-follows terminal CWD changes.
+    pub fn sftp_follow_cwd(&self) -> bool {
+        self.sftp_ctx.follow_cwd()
+    }
+
+    /// Update the persisted SFTP follow-CWD toggle.
+    pub fn set_sftp_follow_cwd(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.sftp_ctx.set_follow_cwd(enabled);
+        cx.notify();
+    }
+
+    /// Toggle the ephemeral per-shell highlight bar on the active terminal tab.
+    pub fn toggle_active_shell_highlight_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.active_terminal_entity(cx) {
+            panel.update(cx, |p, cx| p.toggle_shell_highlight_bar(window, cx));
+            cx.notify();
+        }
     }
 
     /// Cycle cleanly through built-in themes (`Dark -> Light -> Dracula -> OneDark`).
@@ -1055,7 +1127,7 @@ impl WorkspaceView {
 
     fn status_bar_signature(&self, cx: &App) -> StatusBarSignature {
         let active = self.active_terminal_entity(cx);
-        let (sid, metrics_gen, cwd, rec_fmt, zm) = match active {
+        let (sid, metrics_gen, cwd, shell_hl_count, rec_fmt, zm) = match active {
             Some(panel) => {
                 let p = panel.read(cx);
                 let zm_key = p
@@ -1065,16 +1137,18 @@ impl WorkspaceView {
                     Some(p.session_id()),
                     p.remote_metrics_generation(),
                     p.working_dir(cx),
+                    p.session_highlight_count(cx),
                     p.recording_format(cx),
                     zm_key,
                 )
             }
-            None => (None, 0, None, None, None),
+            None => (None, 0, None, 0, None, None),
         };
         (
             sid,
             metrics_gen,
             cwd,
+            shell_hl_count,
             self.transfer_manager.active_count(),
             rec_fmt,
             zm,
@@ -1248,6 +1322,7 @@ impl WorkspaceView {
         let mut settings = self.settings_store.load_or_default();
         settings.keyword_highlighting_enabled = next;
         let _ = self.settings_store.save(&settings);
+        cx.refresh_windows();
         cx.notify();
         next
     }
@@ -1546,8 +1621,14 @@ impl WorkspaceView {
             CommandId::CycleTheme => self.cycle_theme(cx),
             CommandId::FocusSessionSearch => self.focus_session_search(window, cx),
             CommandId::LockVault => self.lock_vault(window, cx),
+            CommandId::OpenSettings => {
+                self.open_command_palette(PaletteMode::Settings, window, cx);
+            }
             CommandId::OpenKeybindings => {
                 self.open_command_palette(PaletteMode::KeybindingsEditor, window, cx);
+            }
+            CommandId::ToggleShellHighlight => {
+                self.toggle_active_shell_highlight_bar(window, cx);
             }
             CommandId::NewWindow => {
                 crate::app::open_main_window(cx);
@@ -1565,6 +1646,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match entry.kind {
+            PaletteEntryKind::Command(CommandId::OpenSettings) => {
+                self.open_command_palette(PaletteMode::Settings, window, cx);
+            }
             PaletteEntryKind::Command(CommandId::OpenKeybindings) => {
                 self.open_command_palette(PaletteMode::KeybindingsEditor, window, cx);
             }
@@ -2596,6 +2680,9 @@ impl Render for WorkspaceView {
             right_open,
         };
 
+        let session_highlight_count = active_terminal
+            .map(|panel| panel.read(cx).session_highlight_count(cx))
+            .unwrap_or(0);
         let status_snapshot = StatusBarSnapshot {
             os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
             scale_factor: window.scale_factor(),
@@ -2608,6 +2695,7 @@ impl Render for WorkspaceView {
             bottom_open,
             autocomplete_enabled: self.intelligence.autocomplete_enabled(),
             keyword_highlighting_enabled: self.keyword_highlighting_enabled(),
+            session_highlight_count,
             recording_format,
             zmodem_progress,
             remote_metrics,
@@ -2637,8 +2725,14 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.open_command_palette(PaletteMode::CommandSearch, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_command_palette(PaletteMode::Settings, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenKeybindings, window, cx| {
                 this.open_command_palette(PaletteMode::KeybindingsEditor, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShellHighlight, window, cx| {
+                this.toggle_active_shell_highlight_bar(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewLocalTab, window, cx| {
                 this.new_local_terminal(window, cx);

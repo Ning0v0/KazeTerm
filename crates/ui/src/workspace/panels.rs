@@ -1,5 +1,6 @@
 //! Dockable workspace panels registered with `gpui-component`'s `DockArea`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -18,6 +19,7 @@ use gpui_kit::{
             BasePanel, BasePanelView, Panel, PanelEvent, PanelInfo, PanelState, TitleStyle,
             panel_handle, register_panel,
         },
+        menu::{PopupMenu, PopupMenuItem},
     },
     div, px,
 };
@@ -68,6 +70,7 @@ pub enum RetryTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalPanelEvent {
     RetryRequested,
+    DuplicateRequested,
     EditSessionRequested(SessionId),
 }
 
@@ -158,6 +161,30 @@ static NEXT_TERMINAL_SEQ: AtomicUsize = AtomicUsize::new(1);
 fn next_default_terminal_title() -> String {
     let seq = NEXT_TERMINAL_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("Local Shell {seq}")
+}
+
+/// Return the lowest available `"Local Shell N"` title (`N >= 1`) not present in `existing_titles`.
+pub fn next_available_local_shell_title<I, S>(existing_titles: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut used = HashSet::new();
+    for title in existing_titles {
+        let trimmed = title.as_ref().trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("local shell ")
+            && let Ok(num) = rest.trim().parse::<usize>()
+            && num >= 1
+        {
+            used.insert(num);
+        }
+    }
+    let mut candidate = 1usize;
+    while used.contains(&candidate) {
+        candidate += 1;
+    }
+    format!("Local Shell {candidate}")
 }
 
 enum TerminalPanelContent {
@@ -319,8 +346,11 @@ impl TerminalPanel {
     }
 
     /// Construct a [`TerminalPanel`] in connecting state for a saved session with persistence metadata.
+    ///
+    /// Allocates a fresh runtime tab [`SessionId`] so multiple live tabs opened from the same
+    /// saved Vault profile stay isolated in SFTP, live-edit, and broadcast registries.
     pub fn connecting_saved_session(
-        session_id: SessionId,
+        profile_id: SessionId,
         title: String,
         tab_color: Option<TabColor>,
         subtitle: Option<String>,
@@ -333,14 +363,14 @@ impl TerminalPanel {
             title
         };
         Self {
-            session_id,
+            session_id: new_session_id(),
             title: SharedString::from(resolved_title),
             tab_color,
             session_kind: RestoredSessionKind::SavedSession {
-                session_id,
+                session_id: profile_id,
                 subtitle,
             },
-            retry_target: Some(RetryTarget::SavedSession(session_id)),
+            retry_target: Some(RetryTarget::SavedSession(profile_id)),
             is_active: false,
             closed: false,
             focus_handle: cx.focus_handle(),
@@ -351,7 +381,7 @@ impl TerminalPanel {
 
     /// Construct a restored saved-session tab in a non-spawning disconnected state.
     pub fn disconnected_saved_session(
-        session_id: SessionId,
+        profile_id: SessionId,
         title: String,
         tab_color: Option<TabColor>,
         subtitle: Option<String>,
@@ -367,14 +397,14 @@ impl TerminalPanel {
             .filter(|s| !s.trim().is_empty())
             .map(|s| SharedString::from(s.to_owned()));
         Self {
-            session_id,
+            session_id: new_session_id(),
             title: SharedString::from(resolved_title),
             tab_color,
             session_kind: RestoredSessionKind::SavedSession {
-                session_id,
+                session_id: profile_id,
                 subtitle,
             },
-            retry_target: Some(RetryTarget::SavedSession(session_id)),
+            retry_target: Some(RetryTarget::SavedSession(profile_id)),
             is_active: false,
             closed: false,
             focus_handle: cx.focus_handle(),
@@ -716,6 +746,23 @@ impl TerminalPanel {
         }
     }
 
+    /// Toggle the ephemeral per-shell highlight bar inside this tab's [`TerminalView`].
+    pub fn toggle_shell_highlight_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let TerminalPanelContent::Live(view) = &self.content {
+            view.update(cx, |tv, cx| tv.toggle_session_highlight_bar(window, cx));
+        }
+    }
+
+    /// Return the number of active ephemeral per-shell highlight rules on this tab.
+    pub fn session_highlight_count(&self, cx: &App) -> usize {
+        match &self.content {
+            TerminalPanelContent::Live(view) => view.read(cx).session_highlight_count(),
+            TerminalPanelContent::Connecting(_)
+            | TerminalPanelContent::Disconnected { .. }
+            | TerminalPanelContent::Error(_) => 0,
+        }
+    }
+
     /// Inject a command string (with optional Enter `\r`) into this terminal tab's active view.
     pub fn inject_command(
         &mut self,
@@ -880,6 +927,34 @@ impl Panel for TerminalPanel {
 
     fn inner_padding(&self, _cx: &App) -> bool {
         false
+    }
+
+    fn dropdown_menu(
+        &mut self,
+        menu: PopupMenu,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let dup_panel = cx.entity().clone();
+        let hl_panel = cx.entity().clone();
+        menu.item(
+            PopupMenuItem::new("Duplicate Shell")
+                .icon(IconName::Copy)
+                .on_click(move |_ev, _window, cx| {
+                    dup_panel.update(cx, |_panel, cx| {
+                        cx.emit(TerminalPanelEvent::DuplicateRequested);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Shell Highlight...")
+                .icon(IconName::Highlighter)
+                .on_click(move |_ev, window, cx| {
+                    hl_panel.update(cx, |panel, cx| {
+                        panel.toggle_shell_highlight_bar(window, cx);
+                    });
+                }),
+        )
     }
 }
 
@@ -1231,6 +1306,38 @@ mod tests {
         assert_eq!(
             TerminalPanelEvent::EditSessionRequested(sid),
             TerminalPanelEvent::EditSessionRequested(sid)
+        );
+    }
+
+    #[test]
+    fn next_available_local_shell_title_reuses_lowest_closed_number() {
+        assert_eq!(
+            next_available_local_shell_title(Vec::<&str>::new()),
+            "Local Shell 1"
+        );
+        assert_eq!(
+            next_available_local_shell_title(["Local Shell 1"]),
+            "Local Shell 2"
+        );
+        // Closing Local Shell 2 leaves only 1 -> next is 2 again.
+        assert_eq!(
+            next_available_local_shell_title(["Local Shell 1", "prod-ssh"]),
+            "Local Shell 2"
+        );
+        // Closing Local Shell 1 leaves 2 -> next reuses 1.
+        assert_eq!(
+            next_available_local_shell_title(["Local Shell 2"]),
+            "Local Shell 1"
+        );
+        // Closing all local shells with SSH tabs still open resets to 1.
+        assert_eq!(
+            next_available_local_shell_title(["prod-ssh", "staging-ssh"]),
+            "Local Shell 1"
+        );
+        // Case-insensitive matching and gap filling.
+        assert_eq!(
+            next_available_local_shell_title(["local shell 1", "LOCAL SHELL 3"]),
+            "Local Shell 2"
         );
     }
 }

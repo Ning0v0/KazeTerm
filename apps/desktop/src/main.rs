@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 //! KazeTerm desktop entry point: thin bootstrap delegating UI startup to `crates/ui`.
 
 fn is_headless_info_flag(arg: &str) -> bool {

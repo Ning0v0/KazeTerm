@@ -1,6 +1,6 @@
 # PROGRESS.md — KazeTerm Development Progress & Verification Log
 
-* **Current Stage**: M6 Complete — `v0.1.1` Released (macOS UX & Bugfix Release)
+* **Current Stage**: M6 Complete — `v0.1.2` Released (UX Fixes, Settings Line Numbers & Per-Shell Highlight)
 * **Execution Rules**: Follow `PLAN.md` Sections 6 & 7 strictly. Advance sequentially from M0 → M6, implement one checkbox item at a time, and update this file only after passing all pre-completion quality gates.
 
 ---
@@ -645,3 +645,28 @@
 * **Version Bump & Local Verification**:
   * Bumped workspace version to `0.1.1` in `Cargo.toml` (and fallback version strings in `package-macos-dmg.sh` and `release.yml`).
   * Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`187` passed, `0` failed, `1` ignored; Telnet loopback tests run outside macOS sandbox), `bash scripts/ci/pure-rust-policy.sh` (`3088` entries across 6 targets), `cargo build -p desktop`, `bash scripts/ci/check-binary-links.sh target/debug/kazeterm`, `target/debug/kazeterm --smoke-check` (`KazeTerm 0.1.1`), and local DMG packaging verification (`KazeTerm.icns` 127 KiB + `CFBundleIconFile` + `0.1.1`).
+
+### 2026-12-26 — KazeTerm v0.1.2 Release (8 UX Bugfixes, Settings Line Numbers & Per-Shell Highlight)
+* **Windows console suppression**:
+  * `apps/desktop/src/main.rs`: Added `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` so launching `kazeterm.exe` on Windows no longer spawns a `cmd` console window.
+  * `crates/ui/src/workspace/remote_edit.rs`: Added `CREATE_NO_WINDOW` (`0x0800_0000`) to `SystemFileOpener::open_file` on Windows when invoking `cmd /C start`.
+* **Local Shell tab numbering reset**:
+  * `crates/ui/src/workspace/panels.rs` & `workspace/mod.rs`: Added `next_available_local_shell_title()` picking the lowest unused `"Local Shell N"` (`N >= 1`) among open center tabs; wired into `new_local_terminal()`, `split_active_terminal()`, and empty-center startup fallback.
+* **SFTP icons, Upload centering, context menu & macOS live editor**:
+  * `crates/ui/src/app.rs`: Switched `gpui_kit::assets::Assets` -> `gpui_kit::assets::AllAssets` so missing Lucide icons (`upload`, `house`, `folder-plus`, `link`, `download`, `settings`, `highlighter`, etc.) load properly and the `Upload` button text + icon center accurately.
+  * `crates/ui/src/workspace/sftp_explorer.rs`: Removed the selection-triggered toolbar buttons (`Edit`, `Download`, `Rename`, `Chmod`, `Del`); double-click opens files for live edit (or navigates dirs), while all actions (`Open`/`Edit`, `Download`, `Rename`, `Chmod`, `Delete`) live in the row `.context_menu(...)`.
+  * `crates/ui/src/workspace/remote_edit.rs`: Fixed macOS `SystemFileOpener` to run `/usr/bin/open -t <path>` (default text editor) with fallback to `/usr/bin/open -e <path>` (TextEdit) checking `.output()` exit status instead of fire-and-forget `.spawn()`, and moved already-open reopen calls onto `spawn_blocking`.
+* **Session Duplicate opens a second live shell**:
+  * `crates/ui/src/workspace/panels.rs`: `connecting_saved_session` and `disconnected_saved_session` now allocate a fresh runtime tab `SessionId` (keeping Vault `profile_id` inside `RestoredSessionKind::SavedSession` / `RetryTarget::SavedSession`) so duplicate tabs stay isolated across SFTP, live-edit, and broadcast registries. Added `TerminalPanelEvent::DuplicateRequested` and `Panel::dropdown_menu` (`Duplicate Shell`, `Shell Highlight...`).
+  * `crates/ui/src/workspace/session_manager.rs` & `workspace/mod.rs`: Changed Session row `"Duplicate"` to launch a second live shell (`launch_session`); added `"Clone Profile"` to duplicate the Vault profile entry.
+* **Autocomplete overlap, vertical wrapping & exact-match lingering (`apt install`)**:
+  * `crates/intelligence/src/autocomplete.rs`: Disabled scattered ordered-subsequence matching for multi-word queries (containing spaces) and long unrelated targets (`len > (query.len() * 4).max(24)`), preventing unrelated long history commands (e.g., `TOKEN=$(sed ...)`) from matching `"apt install"`.
+  * `crates/ui/src/terminal_view.rs`: Filtered out no-op exact-match candidates (`backspaces == 0 && insert_text.is_empty()`), added `compute_autocomplete_popup_placement()` anchoring `Above` via `.bottom(...)` so the popup can never overlap the cursor line, and fixed row flex truncation (`min_w_0`, `flex_shrink_0`, `whitespace_nowrap`) so `History` never wraps vertically.
+* **Titlebar Settings modal & Shell Line Numbers**:
+  * `crates/ui/src/theme.rs`, `keybindings.rs`, `lib.rs`, `workspace/titlebar.rs`, `workspace/command_palette.rs`, `workspace/mod.rs`: Added `AppSettings::show_line_numbers` (persisted, default `false`), `TerminalDisplaySettings` global, `OpenSettings` (`cmd-,` / `ctrl-,`; moved `OpenKeybindings` to `cmd-alt-k` / `ctrl-alt-k`), and `PaletteMode::Settings` with live switches (Line Numbers, Autocomplete, Built-in Keyword Highlighting, SFTP Follow CWD, Theme). Replaced the top-right `Reset Layout` titlebar button with `Settings` while retaining `CommandId::ResetLayout` in the Command Palette.
+  * `crates/ui/src/terminal_view.rs`: Added `compute_line_number_gutter_width()` and `format_viewport_line_number()`, painting a divider and right-aligned muted line numbers (1-based scrollback line numbers in primary screen, viewport rows in alt-screen, `"···"` on folded rows) and shifting IME/grid/canvas metrics cleanly.
+* **Per-shell ephemeral highlight (`Shell Highlight`)**:
+  * `crates/term-engine/src/highlight.rs`: Added `is_empty()`, `rule_count()`, `clear_rules()`, and `add_keyword_rule()`.
+  * `crates/ui/src/terminal_palette.rs`: Added `LayeredCellHighlight` and `coalesce_row_backgrounds_with_layered_highlights()` with priority `Selection > per-shell highlight (force_override) > ANSI cell bg > global built-in`.
+  * `crates/ui/src/terminal_view.rs`, `workspace/panels.rs`, `workspace/status_bar.rs`, `workspace/mod.rs`: Added in-memory per-shell highlight bar (color presets, `Aa` case, `.*` regex, keyword pills, Esc close, cleared on tab close), right-click context menu (`Copy`, `Paste`, `Highlight "<selection>"`, `Shell Highlight...`, `Clear Shell Highlights`), status-bar `Shell HL` indicator chip, and `ToggleShellHighlight` (`cmd-shift-h` / `ctrl-shift-h`). Evaluated live on every paint frame across BOTH primary and alternate screen modes (`less`, `top`, `watch`, flashing TUIs).
+* **Verification**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`193` passed, `0` failed, `1` ignored; 2 Telnet loopback tests run outside macOS sandbox), `bash scripts/ci/pure-rust-policy.sh` (`3088` target-crate entries scanned, clean), and `cargo run -p desktop -- --smoke-check` (`KazeTerm 0.1.1`) all exited `0`.

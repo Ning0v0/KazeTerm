@@ -11,6 +11,7 @@ use gpui_kit::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
+        switch::Switch,
     },
     div, px,
 };
@@ -19,7 +20,7 @@ use crate::keybindings::{
     CommandId, KeybindingConfig, KeybindingStore, active_keybindings, bind_workspace_keys,
     format_shortcut_display,
 };
-use crate::theme::ThemeId;
+use crate::theme::{TerminalDisplaySettings, ThemeId, active_theme_id};
 use crate::workspace::WorkspaceView;
 
 /// Fast pure-Rust fuzzy matcher rewarding exact, prefix, word-boundary, and sequential runs.
@@ -382,6 +383,7 @@ pub fn rank_palette_entries(entries: &[PaletteEntry], query: &str) -> Vec<Palett
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
     CommandSearch,
+    Settings,
     KeybindingsEditor,
 }
 
@@ -793,6 +795,15 @@ impl CommandPaletteOverlay {
                     .border_color(border)
                     .child(div().flex_1().child(Input::new(&self.search_input).small()))
                     .child(
+                        Button::new("palette-open-settings")
+                            .xsmall()
+                            .ghost()
+                            .label("Settings")
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.switch_mode(PaletteMode::Settings, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("palette-open-keybindings")
                             .xsmall()
                             .ghost()
@@ -826,6 +837,234 @@ impl CommandPaletteOverlay {
                     .text_color(muted)
                     .child("Up/Down navigate  |  Enter execute  |  Esc close")
                     .child(format!("{} item(s)", self.filtered_entries.len())),
+            )
+    }
+
+    fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let secondary = theme.secondary;
+
+        let current_theme = active_theme_id(cx);
+        let show_line_numbers = cx
+            .try_global::<TerminalDisplaySettings>()
+            .is_some_and(|s| s.show_line_numbers);
+        let (autocomplete_enabled, keyword_hl_enabled, sftp_follow_cwd) = self
+            .workspace
+            .upgrade()
+            .map(|ws| {
+                let r = ws.read(cx);
+                (
+                    r.autocomplete_enabled(),
+                    r.keyword_highlighting_enabled(),
+                    r.sftp_follow_cwd(),
+                )
+            })
+            .unwrap_or((true, true, true));
+
+        let mut theme_row = div().flex().flex_row().flex_wrap().gap(px(4.0));
+        for (idx, theme_id) in ThemeId::ALL.into_iter().enumerate() {
+            let selected = current_theme == theme_id;
+            let btn = Button::new(("settings-theme-btn", idx)).xsmall();
+            let btn = if selected {
+                btn.primary()
+            } else {
+                btn.secondary()
+            };
+            theme_row = theme_row.child(btn.label(theme_id.label()).on_click(cx.listener(
+                move |this, _ev, _window, cx| {
+                    let ws_weak = this.workspace.clone();
+                    let _ = ws_weak.update(cx, |ws, cx| {
+                        ws.set_theme(theme_id, cx);
+                    });
+                    cx.notify();
+                },
+            )));
+        }
+
+        type SettingToggleFn =
+            Box<dyn Fn(&mut CommandPaletteOverlay, bool, &mut Context<CommandPaletteOverlay>)>;
+        let setting_row = |id: &'static str,
+                           title: &'static str,
+                           desc: &'static str,
+                           checked: bool,
+                           on_toggle: SettingToggleFn| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(border)
+                .bg(secondary)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_xs().text_color(fg).child(title))
+                        .child(div().text_xs().text_color(muted).child(desc)),
+                )
+                .child(Switch::new(id).checked(checked).on_click(cx.listener(
+                    move |this, next: &bool, _window, cx| {
+                        on_toggle(this, *next, cx);
+                    },
+                )))
+        };
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .border_b_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        Button::new("settings-tab-settings")
+                            .xsmall()
+                            .secondary()
+                            .label("Settings"),
+                    )
+                    .child(
+                        Button::new("settings-tab-keybindings")
+                            .xsmall()
+                            .ghost()
+                            .label("Keybindings")
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.switch_mode(PaletteMode::KeybindingsEditor, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        Button::new("settings-to-palette")
+                            .xsmall()
+                            .ghost()
+                            .label("Palette")
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.switch_mode(PaletteMode::CommandSearch, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-close-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Close")
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.dismiss(window, cx);
+                            })),
+                    ),
+            );
+
+        let body = div()
+            .id("settings-panel-body")
+            .max_h(px(380.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .child(setting_row(
+                "settings-show-line-numbers",
+                "Show Shell Line Numbers",
+                "Display line number gutter on the left side of terminal views.",
+                show_line_numbers,
+                Box::new(|this, next, cx| {
+                    let ws_weak = this.workspace.clone();
+                    let _ = ws_weak.update(cx, |ws, cx| {
+                        ws.set_show_line_numbers(next, cx);
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(setting_row(
+                "settings-autocomplete",
+                "Autocomplete Suggestions",
+                "Show inline ghost text and command completion popup while typing.",
+                autocomplete_enabled,
+                Box::new(|this, _next, cx| {
+                    let ws_weak = this.workspace.clone();
+                    let _ = ws_weak.update(cx, |ws, cx| {
+                        ws.toggle_autocomplete(cx);
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(setting_row(
+                "settings-keyword-highlight",
+                "Built-in Keyword Highlighting",
+                "Highlight ERROR, WARN, INFO, URLs, IPv4 addresses, and UUIDs automatically.",
+                keyword_hl_enabled,
+                Box::new(|this, _next, cx| {
+                    let ws_weak = this.workspace.clone();
+                    let _ = ws_weak.update(cx, |ws, cx| {
+                        ws.toggle_keyword_highlighting(cx);
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(setting_row(
+                "settings-sftp-follow-cwd",
+                "SFTP Follow Terminal CWD",
+                "Automatically synchronize the SFTP Explorer path when changing directory in shell.",
+                sftp_follow_cwd,
+                Box::new(|this, next, cx| {
+                    let ws_weak = this.workspace.clone();
+                    let _ = ws_weak.update(cx, |ws, cx| {
+                        ws.set_sftp_follow_cwd(next, cx);
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .child(div().text_xs().text_color(fg).child("Application Theme"))
+                    .child(theme_row),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(header)
+            .child(body)
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .border_t_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Changes are saved automatically to settings.json"),
             )
     }
 
@@ -979,9 +1218,25 @@ impl CommandPaletteOverlay {
                 .border_color(border)
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(fg)
-                        .child("Customize Keybindings"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            Button::new("kb-tab-settings")
+                                .xsmall()
+                                .ghost()
+                                .label("Settings")
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.switch_mode(PaletteMode::Settings, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("kb-tab-keybindings")
+                                .xsmall()
+                                .secondary()
+                                .label("Keybindings"),
+                        ),
                 )
                 .child(
                     div()
@@ -1121,6 +1376,7 @@ impl Render for CommandPaletteOverlay {
 
         let card_body = match self.mode {
             PaletteMode::CommandSearch => self.render_command_search(cx).into_any_element(),
+            PaletteMode::Settings => self.render_settings_panel(cx).into_any_element(),
             PaletteMode::KeybindingsEditor => self.render_keybindings_editor(cx).into_any_element(),
         };
 

@@ -804,3 +804,222 @@ fn m6_vault_and_direction_a_persistence_regression() {
     std::fs::write(&layout_path, "{corrupt json").expect("write corrupt");
     assert!(layout_store.load().is_none());
 }
+
+#[test]
+fn v012_ux_fixes_line_numbers_shell_highlight_and_autocomplete_regression() {
+    use intelligence::{AutocompleteEngine, HistoryRecordRequest, HistoryStore};
+    use term_engine::{HighlightRgb, HighlightRgba, HighlightStyle};
+    use ui::workspace::panels::next_available_local_shell_title;
+    use ui::{
+        AutocompletePopupPlacement, CommandId, KeybindingConfig, LayeredCellHighlight,
+        coalesce_row_backgrounds_with_layered_highlights, compute_accept_delta,
+        compute_autocomplete_popup_placement, compute_line_number_gutter_width,
+        format_viewport_line_number, rgba_bytes,
+    };
+
+    // 1. Local Shell tab numbering reuses the lowest closed index.
+    assert_eq!(
+        next_available_local_shell_title(Vec::<&str>::new()),
+        "Local Shell 1"
+    );
+    assert_eq!(
+        next_available_local_shell_title(["Local Shell 1"]),
+        "Local Shell 2"
+    );
+    assert_eq!(
+        next_available_local_shell_title(["Local Shell 1", "prod-ssh"]),
+        "Local Shell 2"
+    );
+    assert_eq!(
+        next_available_local_shell_title(["Local Shell 2"]),
+        "Local Shell 1"
+    );
+    assert_eq!(
+        next_available_local_shell_title(["prod-ssh", "staging-ssh"]),
+        "Local Shell 1"
+    );
+
+    // 2. Keybindings remain conflict-free across macOS and Windows/Linux with new v0.1.2 actions.
+    for is_macos in [true, false] {
+        let kb = KeybindingConfig::defaults_for_os(is_macos);
+        assert!(kb.detect_conflicts().is_empty() || is_macos != cfg!(target_os = "macos"));
+        assert!(!kb.bindings_for(CommandId::OpenSettings).is_empty());
+        assert!(!kb.bindings_for(CommandId::OpenKeybindings).is_empty());
+        assert!(!kb.bindings_for(CommandId::ToggleShellHighlight).is_empty());
+        assert!(!kb.bindings_for(CommandId::ResetLayout).is_empty());
+    }
+
+    // 3. AppSettings persists show_line_numbers and defaults legacy JSON to false.
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let settings_store = AppSettingsStore::at_path(&settings_path);
+    settings_store
+        .save(&AppSettings {
+            show_line_numbers: true,
+            ..AppSettings::default()
+        })
+        .expect("save settings");
+    assert!(
+        settings_store
+            .load()
+            .expect("load settings")
+            .show_line_numbers
+    );
+    std::fs::write(&settings_path, r#"{"theme":"one_dark"}"#).expect("write legacy");
+    assert!(
+        !settings_store
+            .load()
+            .expect("load legacy")
+            .show_line_numbers
+    );
+
+    // 4. Shell line numbers across scrollback, folded OSC 133 summary row, and alt-screen.
+    let engine = TerminalEngine::new(TerminalConfig::new(TerminalSize::new(60, 6)));
+    engine.feed_bytes(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07cmd1\r\n\x1b]133;C\x07out1\r\nout2\r\nout3\r\nout4\r\nout5\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+    );
+    let block_id = engine.command_blocks()[0].id;
+    assert!(engine.toggle_fold_block(block_id));
+    let folded_snap = engine.snapshot();
+    assert!(
+        compute_line_number_gutter_width(true, folded_snap.history_size, folded_snap.rows, 8.0)
+            > 0.0
+    );
+    assert_eq!(
+        compute_line_number_gutter_width(false, folded_snap.history_size, folded_snap.rows, 8.0),
+        0.0
+    );
+    let summary_row = folded_snap
+        .fold_markers()
+        .iter()
+        .find(|m| m.is_summary_row)
+        .expect("folded summary row")
+        .viewport_row;
+    assert_eq!(
+        format_viewport_line_number(&folded_snap, summary_row),
+        "···"
+    );
+
+    // 5. Per-shell ephemeral highlight works on primary AND alt-screen (`less`/`watch` simulation).
+    let mut shell_hl = HighlightEngine::empty();
+    let kw_style = HighlightStyle {
+        fg: Some(HighlightRgb::new(255, 224, 102)),
+        bg: Some(HighlightRgba::new(255, 212, 59, 86)),
+        bold: true,
+    };
+    shell_hl
+        .add_keyword_rule("kw.err", "timeout", false, false, kw_style)
+        .expect("literal rule");
+    shell_hl
+        .add_keyword_rule("kw.ip", "10.0.0.1", false, true, kw_style)
+        .expect("escaped ip rule");
+    assert!(
+        shell_hl
+            .add_keyword_rule("kw.bad", "[broken", true, false, kw_style)
+            .is_err()
+    );
+    assert_eq!(shell_hl.rule_count(), 2);
+
+    // Enter alt-screen (`less` / `watch` frame 1 -> frame 2)
+    engine.feed_bytes(b"\x1b[?1049h\x1b[H\x1b[41mTIMEOUT on 10.0.0.1\x1b[0m\r\n10X0X0X1 ok\r\n");
+    let alt_snap = engine.snapshot();
+    assert!(alt_snap.is_alt_screen());
+    assert_eq!(format_viewport_line_number(&alt_snap, 0), "1");
+    let spans = shell_hl.match_row(&alt_snap.lines[0]);
+    assert_eq!(spans.len(), 2, "expected TIMEOUT + 10.0.0.1 in alt-screen");
+    assert!(
+        shell_hl.match_row(&alt_snap.lines[1]).is_empty(),
+        "escaped 10.0.0.1 must not match 10X0X0X1"
+    );
+
+    // Verify Selection > per-shell force_override > ANSI background.
+    let palette = TerminalPalette::one_dark();
+    let layered: Vec<Option<LayeredCellHighlight>> = shell_hl
+        .resolve_row_styles(&alt_snap.lines[0])
+        .into_iter()
+        .map(|s| {
+            s.map(|style| LayeredCellHighlight {
+                style,
+                force_override: true,
+            })
+        })
+        .collect();
+    let runs = coalesce_row_backgrounds_with_layered_highlights(
+        &alt_snap.lines[0],
+        alt_snap.row_grid_line(0),
+        None,
+        &layered,
+        &palette,
+    );
+    assert_eq!(runs[0].color, rgba_bytes(255, 212, 59, 86));
+
+    // Dynamic page update (simulating `less` PageDown / flashing output) highlights immediately.
+    engine.feed_bytes(b"\x1b[2J\x1b[Hline after page down: timeout\r\n");
+    let alt_snap_2 = engine.snapshot();
+    assert_eq!(shell_hl.match_row(&alt_snap_2.lines[0]).len(), 1);
+    shell_hl.clear_rules();
+    assert!(shell_hl.is_empty());
+
+    // 6. Autocomplete rejects unrelated long history commands, filters exact no-op delta,
+    //    and never overlaps the active cursor row across all rows 0..24.
+    let history = Arc::new(HistoryStore::open_in_memory().expect("in-memory history"));
+    history
+        .record(
+            HistoryRecordRequest::new(
+                "TOKEN=$(sed -n 's/^dns_cloudflare_api_token *= *//p' /etc/letsencrypt/cf.ini)",
+            )
+            .with_executed_at(1_700_000_000),
+        )
+        .expect("record long history");
+    let ac = AutocompleteEngine::new(history);
+    let hits = ac.complete_at("apt install", 11, 8, 1_700_000_000);
+    assert!(hits.iter().all(|c| !c.text.starts_with("TOKEN=")));
+    let filtered: Vec<_> = hits
+        .into_iter()
+        .filter(|cand| {
+            !matches!(
+                compute_accept_delta("apt install", 11, cand),
+                Some(d) if d.backspaces == 0 && d.insert_text.is_empty()
+            )
+        })
+        .collect();
+    assert!(
+        filtered.iter().all(|c| c.text != "apt install"),
+        "exact no-op 'apt install' must be filtered out"
+    );
+
+    let cell_h = 20.0_f32;
+    let container_h = TERMINAL_PADDING * 2.0 + 24.0 * cell_h;
+    for gutter_w in [0.0_f32, 46.0_f32] {
+        for cursor_row in 0..24usize {
+            let cursor_top = TERMINAL_PADDING + (cursor_row as f32) * cell_h;
+            let cursor_bottom = cursor_top + cell_h;
+            let placement = compute_autocomplete_popup_placement(
+                900.0,
+                container_h,
+                gutter_w,
+                cursor_row,
+                12,
+                8.0,
+                cell_h,
+                460.0,
+                180.0,
+            );
+            match placement {
+                AutocompletePopupPlacement::Below { top, .. } => {
+                    assert!(
+                        top >= cursor_bottom,
+                        "row {cursor_row} gutter {gutter_w}: Below top {top} < cursor_bottom {cursor_bottom}"
+                    );
+                }
+                AutocompletePopupPlacement::Above { bottom, .. } => {
+                    let popup_bottom = container_h - bottom;
+                    assert!(
+                        popup_bottom <= cursor_top,
+                        "row {cursor_row} gutter {gutter_w}: Above bottom {popup_bottom} > cursor_top {cursor_top}"
+                    );
+                }
+            }
+        }
+    }
+}

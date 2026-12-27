@@ -20,6 +20,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dock::{BasePanel, Panel, PanelEvent},
         input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     },
     div, px, rgb,
 };
@@ -811,16 +812,6 @@ impl SftpExplorerPanel {
         cx.notify();
     }
 
-    fn edit_selected_file(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_entry().cloned() else {
-            return;
-        };
-        if entry.file_type == SftpFileType::Directory {
-            return;
-        }
-        self.edit_remote_file(entry.path, cx);
-    }
-
     fn active_ready_client(&self) -> Option<(SessionId, Arc<dyn SftpClient>)> {
         let ctx = self.sftp_ctx.as_ref()?;
         match ctx.active_snapshot() {
@@ -924,11 +915,6 @@ impl SftpExplorerPanel {
         .detach();
     }
 
-    fn selected_entry(&self) -> Option<&SftpEntry> {
-        let path = self.selected_path.as_deref()?;
-        self.entries.iter().find(|e| e.path == path)
-    }
-
     fn enqueue_upload_paths(&mut self, local_paths: &[PathBuf], cx: &mut Context<Self>) {
         let Some((session_id, client)) = self.active_ready_client() else {
             self.notice = Some((
@@ -992,10 +978,8 @@ impl SftpExplorerPanel {
         .detach();
     }
 
-    fn prompt_download_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_entry().cloned() else {
-            return;
-        };
+    fn prompt_download_entry(&mut self, entry: SftpEntry, cx: &mut Context<Self>) {
+        self.selected_path = Some(entry.path.clone());
         if entry.file_type == SftpFileType::Directory {
             self.notice = Some((
                 NoticeKind::Error,
@@ -1041,10 +1025,13 @@ impl SftpExplorerPanel {
         cx.notify();
     }
 
-    fn open_rename_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_entry().cloned() else {
-            return;
-        };
+    fn open_rename_drawer_for(
+        &mut self,
+        entry: SftpEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_path = Some(entry.path.clone());
         let current_name = entry.name.clone();
         let input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("New name");
@@ -1057,10 +1044,8 @@ impl SftpExplorerPanel {
         cx.notify();
     }
 
-    fn open_chmod_drawer(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_entry().cloned() else {
-            return;
-        };
+    fn open_chmod_drawer_for(&mut self, entry: SftpEntry, cx: &mut Context<Self>) {
+        self.selected_path = Some(entry.path.clone());
         let perms = entry
             .permissions
             .unwrap_or_else(|| FilePermissions::from_mode(0o644));
@@ -1068,10 +1053,8 @@ impl SftpExplorerPanel {
         cx.notify();
     }
 
-    fn open_delete_drawer(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_entry().cloned() else {
-            return;
-        };
+    fn open_delete_drawer_for(&mut self, entry: SftpEntry, cx: &mut Context<Self>) {
+        self.selected_path = Some(entry.path.clone());
         self.drawer = Some(InlineDrawer::ConfirmDelete { entry });
         cx.notify();
     }
@@ -1535,10 +1518,6 @@ impl Render for SftpExplorerPanel {
                         .update(cx, |s, cx| s.set_value(p, window, cx));
                 }
 
-                let selected_entry = self.selected_entry();
-                let has_selection = selected_entry.is_some();
-                let can_edit_selection =
-                    selected_entry.is_some_and(|e| e.file_type != SftpFileType::Directory);
                 let follow_enabled = self.sftp_ctx.as_ref().is_none_or(|c| c.follow_cwd());
                 let follow_btn = {
                     let btn = Button::new("sftp-nav-follow")
@@ -1654,8 +1633,7 @@ impl Render for SftpExplorerPanel {
                                     .on_click(cx.listener(|this, _ev, win, cx| {
                                         this.open_mkdir_drawer(win, cx);
                                     })),
-                            )
-                            .when_visible(has_selection, can_edit_selection, cx),
+                            ),
                     );
 
                 if let Some((kind, text)) = &self.notice {
@@ -1810,6 +1788,8 @@ impl Render for SftpExplorerPanel {
                                 .unwrap_or_else(|| "--".to_owned()),
                         );
                         let row_path = entry.path.clone();
+                        let ctx_entry = entry.clone();
+                        let ctx_panel = cx.entity().clone();
                         let is_dir = entry.file_type == SftpFileType::Directory;
 
                         list = list.child(
@@ -1857,7 +1837,14 @@ impl Render for SftpExplorerPanel {
                                                 .child(entry.name.clone()),
                                         ),
                                 )
-                                .child(div().text_xs().text_color(muted).child(meta_line)),
+                                .child(div().text_xs().text_color(muted).child(meta_line))
+                                .context_menu(move |menu, _window, _cx| {
+                                    build_sftp_entry_context_menu(
+                                        menu,
+                                        ctx_panel.clone(),
+                                        ctx_entry.clone(),
+                                    )
+                                }),
                         );
                     }
                 }
@@ -1868,74 +1855,93 @@ impl Render for SftpExplorerPanel {
     }
 }
 
-trait SelectionActionRowExt {
-    fn when_visible(
-        self,
-        visible: bool,
-        can_edit: bool,
-        cx: &mut Context<SftpExplorerPanel>,
-    ) -> Self;
-}
+fn build_sftp_entry_context_menu(
+    menu: PopupMenu,
+    panel: Entity<SftpExplorerPanel>,
+    entry: SftpEntry,
+) -> PopupMenu {
+    let is_dir = entry.file_type == SftpFileType::Directory;
+    let mut menu = menu;
 
-impl SelectionActionRowExt for gpui_kit::Div {
-    fn when_visible(
-        mut self,
-        visible: bool,
-        can_edit: bool,
-        cx: &mut Context<SftpExplorerPanel>,
-    ) -> Self {
-        if visible {
-            if can_edit {
-                self = self.child(
-                    Button::new("sftp-act-edit")
-                        .xsmall()
-                        .secondary()
-                        .label("Edit")
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.edit_selected_file(cx);
-                        })),
-                );
-            }
-            self = self
-                .child(
-                    Button::new("sftp-act-download")
-                        .xsmall()
-                        .secondary()
-                        .label("Download")
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.prompt_download_selected(cx);
-                        })),
-                )
-                .child(
-                    Button::new("sftp-act-rename")
-                        .xsmall()
-                        .ghost()
-                        .label("Rename")
-                        .on_click(cx.listener(|this, _ev, win, cx| {
-                            this.open_rename_drawer(win, cx);
-                        })),
-                )
-                .child(
-                    Button::new("sftp-act-chmod")
-                        .xsmall()
-                        .ghost()
-                        .label("Chmod")
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.open_chmod_drawer(cx);
-                        })),
-                )
-                .child(
-                    Button::new("sftp-act-delete")
-                        .xsmall()
-                        .ghost()
-                        .label("Del")
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.open_delete_drawer(cx);
-                        })),
-                );
-        }
-        self
+    if is_dir {
+        let open_panel = panel.clone();
+        let open_path = entry.path.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Open")
+                .icon(IconName::FolderOpen)
+                .on_click(move |_ev, _window, cx| {
+                    let target = open_path.clone();
+                    open_panel.update(cx, |p, cx| {
+                        p.navigate_to(target, false, cx);
+                    });
+                }),
+        );
+    } else {
+        let edit_panel = panel.clone();
+        let edit_path = entry.path.clone();
+        let dl_panel = panel.clone();
+        let dl_entry = entry.clone();
+        menu = menu
+            .item(PopupMenuItem::new("Edit").icon(IconName::Pencil).on_click(
+                move |_ev, _window, cx| {
+                    let target = edit_path.clone();
+                    edit_panel.update(cx, |p, cx| {
+                        p.selected_path = Some(target.clone());
+                        p.edit_remote_file(target, cx);
+                    });
+                },
+            ))
+            .item(
+                PopupMenuItem::new("Download")
+                    .icon(IconName::Download)
+                    .on_click(move |_ev, _window, cx| {
+                        let target = dl_entry.clone();
+                        dl_panel.update(cx, |p, cx| {
+                            p.prompt_download_entry(target, cx);
+                        });
+                    }),
+            );
     }
+
+    let rename_panel = panel.clone();
+    let rename_entry = entry.clone();
+    let chmod_panel = panel.clone();
+    let chmod_entry = entry.clone();
+    let del_panel = panel;
+    let del_entry = entry;
+
+    menu.item(
+        PopupMenuItem::new("Rename")
+            .icon(IconName::FilePen)
+            .on_click(move |_ev, window, cx| {
+                let target = rename_entry.clone();
+                rename_panel.update(cx, |p, cx| {
+                    p.open_rename_drawer_for(target, window, cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Chmod")
+            .icon(IconName::SlidersHorizontal)
+            .on_click(move |_ev, _window, cx| {
+                let target = chmod_entry.clone();
+                chmod_panel.update(cx, |p, cx| {
+                    p.open_chmod_drawer_for(target, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("Delete")
+            .icon(IconName::Trash)
+            .danger()
+            .on_click(move |_ev, _window, cx| {
+                let target = del_entry.clone();
+                del_panel.update(cx, |p, cx| {
+                    p.open_delete_drawer_for(target, cx);
+                });
+            }),
+    )
 }
 
 #[cfg(test)]

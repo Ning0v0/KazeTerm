@@ -18,15 +18,22 @@ use core_types::{
     Bytes, ConnectionState, ExpectRule, RecordingFormat, RecordingStatus, SessionEvent,
     SessionTransport, TerminalSize, ZmodemDirection, ZmodemProgress, ZmodemState,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::{
-    App, BorderStyle, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point, Render,
-    ScrollDelta as GpuiScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StatefulInteractiveElement as _, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, canvas, component::ActiveTheme as _, div, fill,
-    outline, point, px, size,
+    App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, ScrollDelta as GpuiScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled, Subscription, Task, TextAlign,
+    TextRun, UTF16Selection, UnderlineStyle, Window, canvas,
+    component::{
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenuItem},
+    },
+    div, fill, outline, point, px, size,
 };
 use intelligence::{CompletionKind, ExpectEngine};
 use protocol::{
@@ -34,8 +41,9 @@ use protocol::{
     ZmodemProgressCallback, receive_zmodem, send_zmodem,
 };
 use term_engine::{
-    CellFlags, CellSide, CursorShape, HighlightEngine, HighlightStyle, ScrollDelta, SelectionKind,
-    SessionRecorder, TerminalColor, TerminalEngine, TerminalNamedColor, TerminalSnapshot,
+    CellFlags, CellSide, CursorShape, HighlightEngine, HighlightRgb, HighlightRgba, HighlightStyle,
+    ScrollDelta, SelectionKind, SessionRecorder, TerminalColor, TerminalEngine, TerminalNamedColor,
+    TerminalSnapshot,
 };
 
 use crate::{
@@ -43,7 +51,11 @@ use crate::{
         AutocompletePopupState, PromptInputTracker, PromptTrackerOutcome, compute_accept_delta,
     },
     terminal_input::{encode_keystroke, encode_paste, is_copy_shortcut, is_paste_shortcut},
-    terminal_palette::{TerminalPalette, coalesce_row_backgrounds_with_highlights, rgb_bytes},
+    terminal_palette::{
+        LayeredCellHighlight, TerminalPalette, coalesce_row_backgrounds_with_layered_highlights,
+        rgb_bytes,
+    },
+    theme::TerminalDisplaySettings,
     workspace::WorkspaceHighlightHandle,
     workspace::intelligence_state::WorkspaceIntelligenceHandle,
     workspace::session_manager::WorkspaceVaultHandle,
@@ -743,10 +755,138 @@ pub fn grid_size_from_bounds(bounds: Bounds<Pixels>, cell_w: Pixels, cell_h: Pix
     )
 }
 
+/// Compute the left line-number gutter width in pixels (`0.0` when disabled).
+pub fn compute_line_number_gutter_width(
+    show_line_numbers: bool,
+    history_size: usize,
+    rows: usize,
+    cell_w: f32,
+) -> f32 {
+    if !show_line_numbers {
+        return 0.0;
+    }
+    let max_line = history_size.saturating_add(rows).max(1);
+    let digits = max_line.to_string().len().max(4);
+    (digits as f32) * cell_w.max(1.0) + 14.0
+}
+
+/// Format the 1-based line number shown beside viewport `row_idx`.
+pub fn format_viewport_line_number(snapshot: &TerminalSnapshot, row_idx: usize) -> String {
+    if snapshot.is_alt_screen() {
+        return (row_idx + 1).to_string();
+    }
+    match snapshot.row_grid_line(row_idx) {
+        Some(line) => (line + snapshot.history_size as i32 + 1).max(1).to_string(),
+        None => "···".to_owned(),
+    }
+}
+
+/// Computed anchor for the autocomplete popup ensuring it never overlaps the active cursor row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AutocompletePopupPlacement {
+    Below {
+        left: f32,
+        top: f32,
+        max_height: f32,
+    },
+    Above {
+        left: f32,
+        bottom: f32,
+        max_height: f32,
+    },
+}
+
+/// Choose `Below` (anchored by `top`) or `Above` (anchored by `bottom`) relative to the cursor row.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_autocomplete_popup_placement(
+    container_w: f32,
+    container_h: f32,
+    gutter_w: f32,
+    cursor_row: usize,
+    cursor_col: usize,
+    cell_w: f32,
+    cell_h: f32,
+    popup_w: f32,
+    estimated_popup_h: f32,
+) -> AutocompletePopupPlacement {
+    let cw = cell_w.max(1.0);
+    let ch = cell_h.max(1.0);
+    let gap = 4.0_f32;
+    let margin = 6.0_f32;
+
+    let cursor_top = TERMINAL_PADDING + (cursor_row as f32) * ch;
+    let cursor_bottom = cursor_top + ch;
+    let space_below = (container_h - cursor_bottom - margin).max(0.0);
+    let space_above = (cursor_top - margin).max(0.0);
+
+    let left = (TERMINAL_PADDING + gutter_w + (cursor_col as f32) * cw)
+        .clamp(4.0, (container_w - popup_w - 4.0).max(4.0));
+
+    let min_below = estimated_popup_h.min(120.0);
+    if space_below >= min_below || space_below >= space_above {
+        AutocompletePopupPlacement::Below {
+            left,
+            top: cursor_bottom + gap,
+            max_height: space_below.clamp(48.0, 240.0),
+        }
+    } else {
+        AutocompletePopupPlacement::Above {
+            left,
+            bottom: (container_h - cursor_top + gap).max(4.0),
+            max_height: space_above.clamp(48.0, 240.0),
+        }
+    }
+}
+
+/// Vivid high-contrast color presets for ephemeral per-shell highlights.
+const SESSION_HIGHLIGHT_PRESETS: [(&str, HighlightRgb, HighlightRgba); 6] = [
+    (
+        "Yellow",
+        HighlightRgb::new(255, 224, 102),
+        HighlightRgba::new(255, 212, 59, 86),
+    ),
+    (
+        "Cyan",
+        HighlightRgb::new(102, 217, 232),
+        HighlightRgba::new(34, 184, 207, 86),
+    ),
+    (
+        "Magenta",
+        HighlightRgb::new(238, 130, 238),
+        HighlightRgba::new(190, 75, 219, 86),
+    ),
+    (
+        "Green",
+        HighlightRgb::new(105, 219, 124),
+        HighlightRgba::new(64, 192, 87, 86),
+    ),
+    (
+        "Orange",
+        HighlightRgb::new(255, 169, 77),
+        HighlightRgba::new(253, 126, 20, 86),
+    ),
+    (
+        "Red",
+        HighlightRgb::new(255, 135, 135),
+        HighlightRgba::new(250, 82, 82, 86),
+    ),
+];
+
+#[derive(Debug, Clone)]
+struct SessionHighlightEntry {
+    id: String,
+    query: String,
+    is_regex: bool,
+    case_sensitive: bool,
+    color_idx: usize,
+}
+
 struct TerminalPrepaintState {
     snapshot: TerminalSnapshot,
     cell_width: Pixels,
     cell_height: Pixels,
+    gutter_width: Pixels,
+    text_bounds: Bounds<Pixels>,
 }
 
 /// GPU-accelerated GPUI terminal view rendering a [`TerminalEngine`] backed by [`SessionTransport`].
@@ -760,6 +900,7 @@ pub struct TerminalView {
     base_font: Font,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    gutter_width_cell: Rc<Cell<Pixels>>,
     cell_metrics: Rc<Cell<(Pixels, Pixels)>>,
     last_cursor: Rc<Cell<(usize, usize)>>,
     last_size: Rc<Cell<TerminalSize>>,
@@ -768,6 +909,16 @@ pub struct TerminalView {
     ime: ImeState,
     last_ime_cursor: Option<(usize, usize)>,
     highlight_enabled: bool,
+    session_highlighter: HighlightEngine,
+    session_highlights: Vec<SessionHighlightEntry>,
+    next_session_highlight_seq: u64,
+    highlight_bar_open: bool,
+    highlight_input: Option<Entity<InputState>>,
+    highlight_input_sub: Option<Subscription>,
+    highlight_color_idx: usize,
+    highlight_is_regex: bool,
+    highlight_case_sensitive: bool,
+    highlight_error: Option<String>,
     is_selecting: bool,
     scroll_pixel_remainder: f32,
     recorder: Arc<Mutex<Option<Arc<SessionRecorder>>>>,
@@ -776,6 +927,7 @@ pub struct TerminalView {
     pump_task: tokio::task::JoinHandle<()>,
     _zmodem_picker_task: Task<()>,
     _pacing_task: Task<()>,
+    _display_settings_sub: Option<Subscription>,
 }
 
 impl TerminalView {
@@ -879,6 +1031,10 @@ impl TerminalView {
 
         let (cols, rows) = engine.size();
         let initial_size = TerminalSize::new(cols as u16, rows as u16);
+        let display_settings_sub = cx
+            .try_global::<TerminalDisplaySettings>()
+            .is_some()
+            .then(|| cx.observe_global::<TerminalDisplaySettings>(|_this, cx| cx.notify()));
 
         Self {
             engine,
@@ -890,6 +1046,7 @@ impl TerminalView {
             base_font,
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             bounds_cell: Rc::new(Cell::new(Bounds::default())),
+            gutter_width_cell: Rc::new(Cell::new(px(0.0))),
             cell_metrics: Rc::new(Cell::new((px(8.0), px(18.0)))),
             last_cursor: Rc::new(Cell::new((0, 0))),
             last_size: Rc::new(Cell::new(initial_size)),
@@ -898,6 +1055,16 @@ impl TerminalView {
             ime: ImeState::default(),
             last_ime_cursor: None,
             highlight_enabled: true,
+            session_highlighter: HighlightEngine::empty(),
+            session_highlights: Vec::new(),
+            next_session_highlight_seq: 1,
+            highlight_bar_open: false,
+            highlight_input: None,
+            highlight_input_sub: None,
+            highlight_color_idx: 0,
+            highlight_is_regex: false,
+            highlight_case_sensitive: false,
+            highlight_error: None,
             is_selecting: false,
             scroll_pixel_remainder: 0.0,
             recorder,
@@ -906,6 +1073,7 @@ impl TerminalView {
             pump_task,
             _zmodem_picker_task: zmodem_picker_task,
             _pacing_task: pacing_task,
+            _display_settings_sub: display_settings_sub,
         }
     }
 
@@ -996,6 +1164,135 @@ impl TerminalView {
         next
     }
 
+    /// Return the number of active ephemeral per-shell highlight rules in this terminal tab.
+    pub fn session_highlight_count(&self) -> usize {
+        self.session_highlights.len()
+    }
+
+    /// Toggle the floating ephemeral per-shell highlight bar (creating its input lazily).
+    pub fn toggle_session_highlight_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.highlight_bar_open {
+            self.highlight_bar_open = false;
+            self.highlight_error = None;
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.ensure_highlight_input(window, cx);
+            self.highlight_bar_open = true;
+            if let Some(input) = &self.highlight_input {
+                let fh = input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn ensure_highlight_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.highlight_input.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Highlight keyword..."));
+        let sub = cx.subscribe_in(&input, window, |this, input, event, _window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let query = input.read(cx).value().to_string();
+                if !query.trim().is_empty()
+                    && this
+                        .add_session_highlight(
+                            query.trim(),
+                            this.highlight_is_regex,
+                            this.highlight_case_sensitive,
+                            None,
+                            cx,
+                        )
+                        .is_ok()
+                {
+                    input.update(cx, |s, cx| s.set_value("", _window, cx));
+                }
+            }
+        });
+        self.highlight_input = Some(input);
+        self.highlight_input_sub = Some(sub);
+    }
+
+    /// Add an ephemeral per-shell highlight rule kept strictly in memory until this tab closes.
+    pub fn add_session_highlight(
+        &mut self,
+        query: &str,
+        is_regex: bool,
+        case_sensitive: bool,
+        color_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.highlight_error = Some("Keyword cannot be empty.".to_owned());
+            cx.notify();
+            return Err("Keyword cannot be empty.".to_owned());
+        }
+
+        // Replace existing identical rule to avoid duplicates.
+        if let Some(existing_id) = self
+            .session_highlights
+            .iter()
+            .find(|e| {
+                e.query == trimmed && e.is_regex == is_regex && e.case_sensitive == case_sensitive
+            })
+            .map(|e| e.id.clone())
+        {
+            self.remove_session_highlight(&existing_id, cx);
+        }
+
+        let resolved_color_idx =
+            color_idx.unwrap_or(self.highlight_color_idx) % SESSION_HIGHLIGHT_PRESETS.len();
+        let (_, fg, bg) = SESSION_HIGHLIGHT_PRESETS[resolved_color_idx];
+        let style = HighlightStyle {
+            fg: Some(fg),
+            bg: Some(bg),
+            bold: true,
+        };
+
+        let id = format!("shell.hl.{}", self.next_session_highlight_seq);
+        if let Err(err) =
+            self.session_highlighter
+                .add_keyword_rule(&id, trimmed, is_regex, case_sensitive, style)
+        {
+            let msg = err.message;
+            self.highlight_error = Some(msg.clone());
+            cx.notify();
+            return Err(msg);
+        }
+
+        self.next_session_highlight_seq = self.next_session_highlight_seq.saturating_add(1);
+        self.session_highlights.push(SessionHighlightEntry {
+            id,
+            query: trimmed.to_owned(),
+            is_regex,
+            case_sensitive,
+            color_idx: resolved_color_idx,
+        });
+        if color_idx.is_none() {
+            self.highlight_color_idx = (resolved_color_idx + 1) % SESSION_HIGHLIGHT_PRESETS.len();
+        }
+        self.highlight_error = None;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Remove a single ephemeral per-shell highlight rule by its ID.
+    pub fn remove_session_highlight(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.session_highlighter.remove_rule(id);
+        self.session_highlights.retain(|entry| entry.id != id);
+        self.highlight_error = None;
+        cx.notify();
+    }
+
+    /// Clear all ephemeral per-shell highlight rules for this terminal tab.
+    pub fn clear_session_highlights(&mut self, cx: &mut Context<Self>) {
+        self.session_highlighter.clear_rules();
+        self.session_highlights.clear();
+        self.highlight_error = None;
+        cx.notify();
+    }
+
     /// Update the fallback terminal palette and schedule a repaint.
     pub fn set_palette(&mut self, palette: TerminalPalette, cx: &mut Context<Self>) {
         self.palette = palette;
@@ -1072,9 +1369,18 @@ impl TerminalView {
             self.autocomplete.clear();
             return;
         }
-        let cands = intel
+        let cursor_byte = self.prompt_tracker.cursor_byte();
+        let cands: Vec<_> = intel
             .state
-            .complete(buf, self.prompt_tracker.cursor_byte(), 8);
+            .complete(buf, cursor_byte, 8)
+            .into_iter()
+            .filter(|cand| {
+                !matches!(
+                    compute_accept_delta(buf, cursor_byte, cand),
+                    Some(delta) if delta.backspaces == 0 && delta.insert_text.is_empty()
+                )
+            })
+            .collect();
         self.autocomplete.update(buf, cands);
     }
 
@@ -1122,9 +1428,12 @@ impl TerminalView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
         record_terminal_vault_activity(cx);
         if is_copy_shortcut(&event.keystroke) {
             if let Some(text) = self.engine.selected_text()
@@ -1518,10 +1827,17 @@ impl Render for TerminalView {
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let prepaint_glyph_cache = Rc::clone(&glyph_cache);
         let bounds_cell = Rc::clone(&self.bounds_cell);
+        let gutter_width_cell = Rc::clone(&self.gutter_width_cell);
+        let prepaint_gutter_cell = Rc::clone(&gutter_width_cell);
         let cell_metrics = Rc::clone(&self.cell_metrics);
         let last_cursor = Rc::clone(&self.last_cursor);
         let last_size = Rc::clone(&self.last_size);
         let resize_recorder = Arc::clone(&self.recorder);
+        let show_line_numbers = cx
+            .try_global::<TerminalDisplaySettings>()
+            .is_some_and(|s| s.show_line_numbers);
+        let session_hl_engine: Option<HighlightEngine> =
+            (!self.session_highlighter.is_empty()).then(|| self.session_highlighter.clone());
         let ghost_text =
             effective_autocomplete_ghost_text(&self.ime, &self.autocomplete, &self.prompt_tracker);
 
@@ -1549,33 +1865,47 @@ impl Render for TerminalView {
 
         let popup_el = if self.autocomplete.is_visible() && !ime_composing {
             let bounds = self.bounds_cell.get();
+            let gutter_w = f32::from(self.gutter_width_cell.get());
             let (cell_w, cell_h) = self.cell_metrics.get();
             let (cursor_row, cursor_col) = self.last_cursor.get();
-            let cw = f32::from(cell_w).max(1.0);
-            let ch = f32::from(cell_h).max(1.0);
-            let popup_w_px = 440.0_f32;
+            let popup_w_px = 460.0_f32;
             let row_h_px = 24.0_f32;
-            let popup_h_px =
+            let estimated_h_px =
                 (self.autocomplete.candidates.len() as f32 * row_h_px + 28.0).min(240.0);
-            let vw = f32::from(bounds.size.width).max(popup_w_px + 16.0);
-            let vh = f32::from(bounds.size.height).max(96.0);
-            let left_px = ((cursor_col as f32) * cw).clamp(4.0, (vw - popup_w_px - 4.0).max(4.0))
-                + TERMINAL_PADDING;
-            let below_top = ((cursor_row + 1) as f32) * ch + 2.0 + TERMINAL_PADDING;
-            let above_top =
-                ((cursor_row as f32) * ch - popup_h_px - 2.0).max(4.0) + TERMINAL_PADDING;
-            let top_px = if below_top + popup_h_px <= vh - 4.0 {
-                below_top
-            } else {
-                above_top
+            let container_w = f32::from(bounds.size.width) + gutter_w + TERMINAL_PADDING * 2.0;
+            let container_h = f32::from(bounds.size.height) + TERMINAL_PADDING * 2.0;
+            let placement = compute_autocomplete_popup_placement(
+                container_w.max(popup_w_px + 16.0),
+                container_h.max(96.0),
+                gutter_w,
+                cursor_row,
+                cursor_col,
+                f32::from(cell_w),
+                f32::from(cell_h),
+                popup_w_px,
+                estimated_h_px,
+            );
+
+            let (left_px, max_h_px, anchor_top, anchor_bottom) = match placement {
+                AutocompletePopupPlacement::Below {
+                    left,
+                    top,
+                    max_height,
+                } => (left, max_height, Some(top), None),
+                AutocompletePopupPlacement::Above {
+                    left,
+                    bottom,
+                    max_height,
+                } => (left, max_height, None, Some(bottom)),
             };
 
             let mut panel = div()
                 .id("term-autocomplete-popup")
                 .absolute()
                 .left(px(left_px))
-                .top(px(top_px))
                 .w(px(popup_w_px))
+                .max_h(px(max_h_px))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .rounded(px(crate::theme::RADIUS_POPUP))
@@ -1583,9 +1913,27 @@ impl Render for TerminalView {
                 .border_color(popup_border)
                 .bg(popup_bg)
                 .p(px(4.0))
-                .gap(px(2.0));
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                });
+            if let Some(top_px) = anchor_top {
+                panel = panel.top(px(top_px));
+            }
+            if let Some(bottom_px) = anchor_bottom {
+                panel = panel.bottom(px(bottom_px));
+            }
 
             let selected_idx = self.autocomplete.selected_index;
+            let mut list = div()
+                .id("term-autocomplete-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+
             for (idx, cand) in self.autocomplete.candidates.iter().enumerate() {
                 let is_sel = idx == selected_idx;
                 let badge = match cand.kind {
@@ -1602,14 +1950,14 @@ impl Render for TerminalView {
                     CompletionKind::Subcommand => popup_warning,
                 };
 
-                panel = panel.child(
+                list = list.child(
                     div()
                         .id(("term-ac-item", idx))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .px(px(6.0))
                         .py(px(3.0))
                         .rounded(px(crate::theme::RADIUS_INPUT))
@@ -1619,6 +1967,8 @@ impl Render for TerminalView {
                         }))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1626,6 +1976,8 @@ impl Render for TerminalView {
                                 .overflow_hidden()
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(5.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
@@ -1638,6 +1990,11 @@ impl Render for TerminalView {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .whitespace_nowrap()
                                         .text_xs()
                                         .text_color(title_color)
                                         .child(cand.text.clone()),
@@ -1645,16 +2002,21 @@ impl Render for TerminalView {
                         )
                         .child(
                             div()
+                                .max_w(px(160.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .truncate()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .text_color(popup_muted)
-                                .overflow_hidden()
                                 .child(cand.description.clone()),
                         ),
                 );
             }
 
-            panel = panel.child(
+            panel = panel.child(list).child(
                 div()
+                    .flex_shrink_0()
                     .px(px(6.0))
                     .pt(px(2.0))
                     .border_t_1()
@@ -1714,6 +2076,213 @@ impl Render for TerminalView {
                 Vec::new()
             };
 
+        let highlight_bar_el = if self.highlight_bar_open {
+            let (swatch_name, swatch_fg, swatch_bg) = SESSION_HIGHLIGHT_PRESETS
+                [self.highlight_color_idx % SESSION_HIGHLIGHT_PRESETS.len()];
+            let swatch_color = rgba_swatch_color(swatch_bg, swatch_fg);
+            let input_ent = self.highlight_input.clone();
+            let is_regex = self.highlight_is_regex;
+            let case_sensitive = self.highlight_case_sensitive;
+            let entries = self.session_highlights.clone();
+            let error_msg = self.highlight_error.clone();
+
+            let mut controls = div().flex().flex_row().items_center().gap(px(4.0));
+
+            if let Some(input) = input_ent {
+                controls = controls.child(div().w(px(190.0)).child(Input::new(&input).xsmall()));
+            }
+
+            controls = controls
+                .child(
+                    Button::new("shell-hl-color")
+                        .xsmall()
+                        .ghost()
+                        .tooltip(format!("Color: {swatch_name} (click to cycle)"))
+                        .child(div().size(px(10.0)).rounded_full().bg(swatch_color))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.highlight_color_idx =
+                                (this.highlight_color_idx + 1) % SESSION_HIGHLIGHT_PRESETS.len();
+                            cx.notify();
+                        })),
+                )
+                .child({
+                    let btn = Button::new("shell-hl-case")
+                        .xsmall()
+                        .label("Aa")
+                        .tooltip("Match case");
+                    let btn = if case_sensitive {
+                        btn.secondary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn.on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.highlight_case_sensitive = !this.highlight_case_sensitive;
+                        cx.notify();
+                    }))
+                })
+                .child({
+                    let btn = Button::new("shell-hl-regex")
+                        .xsmall()
+                        .label(".*")
+                        .tooltip("Regular expression");
+                    let btn = if is_regex {
+                        btn.secondary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn.on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.highlight_is_regex = !this.highlight_is_regex;
+                        cx.notify();
+                    }))
+                })
+                .child(
+                    Button::new("shell-hl-add")
+                        .xsmall()
+                        .primary()
+                        .label("+ Add")
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            let Some(input) = this.highlight_input.clone() else {
+                                return;
+                            };
+                            let query = input.read(cx).value().to_string();
+                            if this
+                                .add_session_highlight(
+                                    &query,
+                                    this.highlight_is_regex,
+                                    this.highlight_case_sensitive,
+                                    None,
+                                    cx,
+                                )
+                                .is_ok()
+                            {
+                                input.update(cx, |s, cx| s.set_value("", window, cx));
+                            }
+                        })),
+                );
+
+            if !entries.is_empty() {
+                controls = controls.child(
+                    Button::new("shell-hl-clear")
+                        .xsmall()
+                        .ghost()
+                        .label("Clear")
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.clear_session_highlights(cx);
+                        })),
+                );
+            }
+
+            controls = controls.child(
+                Button::new("shell-hl-close")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::X)
+                    .tooltip("Close bar (keeps highlights active)")
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.highlight_bar_open = false;
+                        this.highlight_error = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
+            );
+
+            let mut bar = div()
+                .id("term-shell-highlight-bar")
+                .absolute()
+                .top(px(8.0))
+                .right(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(6.0))
+                .rounded(px(crate::theme::RADIUS_POPUP))
+                .border_1()
+                .border_color(popup_border)
+                .bg(popup_bg)
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_key_down(|_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        cx.stop_propagation();
+                        this.highlight_bar_open = false;
+                        this.highlight_error = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(controls);
+
+            if let Some(err) = error_msg {
+                bar = bar.child(div().text_xs().text_color(theme.danger).child(err));
+            }
+
+            if !entries.is_empty() {
+                let mut pills = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .max_w(px(420.0));
+                for (idx, entry) in entries.iter().enumerate() {
+                    let (_, p_fg, p_bg) = SESSION_HIGHLIGHT_PRESETS
+                        [entry.color_idx % SESSION_HIGHLIGHT_PRESETS.len()];
+                    let dot = rgba_swatch_color(p_bg, p_fg);
+                    let id_rm = entry.id.clone();
+                    let label = if entry.is_regex {
+                        format!("/{}/", entry.query)
+                    } else {
+                        entry.query.clone()
+                    };
+                    pills = pills.child(
+                        div()
+                            .id(("shell-hl-pill", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(popup_border)
+                            .bg(popup_panel)
+                            .text_xs()
+                            .text_color(popup_fg)
+                            .child(div().size(px(7.0)).rounded_full().bg(dot))
+                            .child(label)
+                            .child(
+                                div()
+                                    .id(("shell-hl-pill-rm", idx))
+                                    .cursor_pointer()
+                                    .text_color(popup_muted)
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.remove_session_highlight(&id_rm, cx);
+                                    })),
+                            ),
+                    );
+                }
+                bar = bar.child(pills);
+            }
+
+            Some(bar)
+        } else {
+            None
+        };
+
+        let ctx_entity = cx.entity().clone();
+        let ctx_selection = self
+            .engine
+            .selected_text()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let ctx_hl_count = self.session_highlights.len();
+        let ctx_border_color = theme.border;
+
         div()
             .id("terminal-view")
             .relative()
@@ -1727,6 +2296,83 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .context_menu(move |menu, _window, _cx| {
+                let mut menu = menu;
+                if let Some(sel) = ctx_selection.clone() {
+                    let copy_sel = sel.clone();
+                    menu = menu.item(PopupMenuItem::new("Copy").icon(IconName::Copy).on_click(
+                        move |_ev, _w, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_sel.clone()));
+                        },
+                    ));
+                }
+                let paste_ent = ctx_entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Paste")
+                        .icon(IconName::ClipboardPaste)
+                        .on_click(move |_ev, _w, cx| {
+                            if let Some(item) = cx.read_from_clipboard()
+                                && let Some(text) = item.text()
+                                && !text.is_empty()
+                            {
+                                paste_ent.update(cx, |tv, cx| {
+                                    let snap = tv.engine.snapshot();
+                                    let cursor_row_text = snap.line_text(snap.cursor.row);
+                                    tv.prompt_tracker.handle_paste(
+                                        &text,
+                                        snap.is_alt_screen(),
+                                        cursor_row_text.as_deref(),
+                                    );
+                                    tv.refresh_autocomplete(&snap, cx);
+                                    tv.engine.scroll_to_bottom();
+                                    tv.send_bytes(encode_paste(&text, snap.bracketed_paste));
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+                menu = menu.separator();
+                if let Some(sel) = ctx_selection.clone()
+                    && !sel.contains('\n')
+                    && sel.chars().count() <= 80
+                {
+                    let hl_sel_ent = ctx_entity.clone();
+                    let label = format!("Highlight \"{sel}\"");
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(IconName::Highlighter)
+                            .on_click(move |_ev, _w, cx| {
+                                let kw = sel.clone();
+                                hl_sel_ent.update(cx, |tv, cx| {
+                                    let _ = tv.add_session_highlight(&kw, false, false, None, cx);
+                                });
+                            }),
+                    );
+                }
+                let toggle_ent = ctx_entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Shell Highlight...")
+                        .icon(IconName::Highlighter)
+                        .on_click(move |_ev, window, cx| {
+                            toggle_ent.update(cx, |tv, cx| {
+                                tv.toggle_session_highlight_bar(window, cx);
+                            });
+                        }),
+                );
+                if ctx_hl_count > 0 {
+                    let clear_ent = ctx_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Clear Shell Highlights")
+                            .icon(IconName::Trash)
+                            .on_click(move |_ev, _w, cx| {
+                                clear_ent.update(cx, |tv, cx| {
+                                    tv.clear_session_highlights(cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
             .child(
                 canvas(
                     move |bounds, window, _cx| {
@@ -1748,12 +2394,31 @@ impl Render for TerminalView {
                         let cell_width = probe.width.max(px(1.0));
                         let cell_height = px((font_size_px * line_height_ratio).ceil().max(1.0));
 
-                        bounds_cell.set(bounds);
-                        cell_metrics.set((cell_width, cell_height));
-
                         let cw = f32::from(cell_width).max(1.0);
                         let ch = f32::from(cell_height).max(1.0);
-                        let (cols, rows) = grid_size_from_bounds(bounds, cell_width, cell_height);
+                        let rows_est =
+                            ((f32::from(bounds.size.height) / ch).floor() as usize).max(1);
+                        let gutter_w_px = compute_line_number_gutter_width(
+                            show_line_numbers,
+                            engine.history_size(),
+                            rows_est,
+                            cw,
+                        );
+                        let gutter_width = px(gutter_w_px);
+                        let text_bounds = Bounds::new(
+                            point(bounds.origin.x + gutter_width, bounds.origin.y),
+                            size(
+                                (bounds.size.width - gutter_width).max(cell_width * 2.0),
+                                bounds.size.height,
+                            ),
+                        );
+
+                        bounds_cell.set(text_bounds);
+                        prepaint_gutter_cell.set(gutter_width);
+                        cell_metrics.set((cell_width, cell_height));
+
+                        let (cols, rows) =
+                            grid_size_from_bounds(text_bounds, cell_width, cell_height);
                         let new_size = TerminalSize {
                             cols,
                             rows,
@@ -1790,6 +2455,8 @@ impl Render for TerminalView {
                             snapshot,
                             cell_width,
                             cell_height,
+                            gutter_width,
+                            text_bounds,
                         }
                     },
                     move |bounds, state, window, cx| {
@@ -1797,11 +2464,13 @@ impl Render for TerminalView {
                             snapshot,
                             cell_width,
                             cell_height,
+                            gutter_width,
+                            text_bounds,
                         } = state;
 
                         window.handle_input(
                             &ime_focus_handle,
-                            ElementInputHandler::new(bounds, ime_entity.clone()),
+                            ElementInputHandler::new(text_bounds, ime_entity.clone()),
                             cx,
                         );
 
@@ -1811,6 +2480,17 @@ impl Render for TerminalView {
                         let ch = f32::from(cell_height);
                         let font_size = px(font_size_px);
 
+                        if gutter_width > px(0.0) {
+                            let divider_x = bounds.origin.x + gutter_width - px(5.0);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(divider_x, bounds.origin.y),
+                                    size(px(1.0), bounds.size.height),
+                                ),
+                                ctx_border_color,
+                            ));
+                        }
+
                         let hl_guard = if !snapshot.is_alt_screen() && local_highlight_enabled {
                             highlight_engine.as_ref().and_then(|e| e.read().ok())
                         } else {
@@ -1818,24 +2498,81 @@ impl Render for TerminalView {
                         };
                         let hl_engine: Option<&HighlightEngine> =
                             hl_guard.as_deref().filter(|engine| engine.is_enabled());
+                        let shell_hl: Option<&HighlightEngine> = session_hl_engine.as_ref();
 
                         for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
-                            let row_y = bounds.origin.y + px((row_idx as f32) * ch);
+                            let row_y = text_bounds.origin.y + px((row_idx as f32) * ch);
+                            if gutter_width > px(0.0) {
+                                let label = format_viewport_line_number(&snapshot, row_idx);
+                                let mut num_color = palette.foreground;
+                                num_color.a = 0.40;
+                                let run = TextRun {
+                                    len: label.len(),
+                                    font: base_font.clone(),
+                                    color: num_color,
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                let shaped = window.text_system().shape_line(
+                                    label.into(),
+                                    font_size,
+                                    &[run],
+                                    None,
+                                );
+                                let num_area_w = (gutter_width - px(10.0)).max(px(1.0));
+                                let _ = shaped.paint(
+                                    point(bounds.origin.x, row_y),
+                                    cell_height,
+                                    TextAlign::Right,
+                                    Some(num_area_w),
+                                    window,
+                                    cx,
+                                );
+                            }
+
                             let grid_line = snapshot.row_grid_line(row_idx);
-                            let row_highlights: Vec<Option<HighlightStyle>> =
+                            let global_styles: Vec<Option<HighlightStyle>> =
                                 match (grid_line, hl_engine) {
                                     (Some(_), Some(hl)) => hl.resolve_row_styles(row_cells),
                                     _ => Vec::new(),
                                 };
+                            let session_styles: Vec<Option<HighlightStyle>> = match shell_hl {
+                                Some(shl) => shl.resolve_row_styles(row_cells),
+                                None => Vec::new(),
+                            };
 
-                            for run in coalesce_row_backgrounds_with_highlights(
+                            let row_highlights: Vec<Option<LayeredCellHighlight>> =
+                                if global_styles.is_empty() && session_styles.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    (0..row_cells.len())
+                                        .map(|c| {
+                                            if let Some(Some(s)) = session_styles.get(c) {
+                                                Some(LayeredCellHighlight {
+                                                    style: *s,
+                                                    force_override: true,
+                                                })
+                                            } else if let Some(Some(g)) = global_styles.get(c) {
+                                                Some(LayeredCellHighlight {
+                                                    style: *g,
+                                                    force_override: false,
+                                                })
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect()
+                                };
+
+                            for run in coalesce_row_backgrounds_with_layered_highlights(
                                 row_cells,
                                 grid_line,
                                 snapshot.selection,
                                 &row_highlights,
                                 &palette,
                             ) {
-                                let x = bounds.origin.x + px((run.start_col as f32) * cw);
+                                let x = text_bounds.origin.x + px((run.start_col as f32) * cw);
                                 let width = px(((run.end_col - run.start_col) as f32) * cw);
                                 window.paint_quad(fill(
                                     Bounds::new(point(x, row_y), size(width, cell_height)),
@@ -1862,18 +2599,21 @@ impl Render for TerminalView {
                                 let mut cell_flags = cell.flags;
 
                                 if !selected
-                                    && !cell.flags.is_inverse()
-                                    && cell.fg
-                                        == TerminalColor::Named(TerminalNamedColor::Foreground)
-                                    && let Some(Some(hl)) = row_highlights.get(col_idx)
+                                    && let Some(Some(layered)) = row_highlights.get(col_idx)
+                                    && (layered.force_override
+                                        || (!cell.flags.is_inverse()
+                                            && cell.fg
+                                                == TerminalColor::Named(
+                                                    TerminalNamedColor::Foreground,
+                                                )))
                                 {
-                                    if let Some(rgb) = hl.fg {
+                                    if let Some(rgb) = layered.style.fg {
                                         fg = rgb_bytes(rgb.r, rgb.g, rgb.b);
                                         if cell.flags.is_dim() {
                                             fg.a *= 0.65;
                                         }
                                     }
-                                    if hl.bold {
+                                    if layered.style.bold {
                                         cell_flags = cell_flags.with_bold();
                                     }
                                 }
@@ -1887,7 +2627,7 @@ impl Render for TerminalView {
                                     &base_font,
                                     window,
                                 );
-                                let cell_x = bounds.origin.x + px((col_idx as f32) * cw);
+                                let cell_x = text_bounds.origin.x + px((col_idx as f32) * cw);
                                 let align_width = if cell.flags.is_wide() {
                                     cell_width * 2.0
                                 } else {
@@ -1905,8 +2645,10 @@ impl Render for TerminalView {
                         }
 
                         if snapshot.cursor.visible {
-                            let cursor_x = bounds.origin.x + px((snapshot.cursor.col as f32) * cw);
-                            let cursor_y = bounds.origin.y + px((snapshot.cursor.row as f32) * ch);
+                            let cursor_x =
+                                text_bounds.origin.x + px((snapshot.cursor.col as f32) * cw);
+                            let cursor_y =
+                                text_bounds.origin.y + px((snapshot.cursor.row as f32) * ch);
                             let is_wide = snapshot
                                 .cell(snapshot.cursor.row, snapshot.cursor.col)
                                 .is_some_and(|c| c.flags.is_wide());
@@ -2036,8 +2778,13 @@ impl Render for TerminalView {
                 .size_full(),
             )
             .children(gutter_chips)
+            .children(highlight_bar_el)
             .children(popup_el)
     }
+}
+
+fn rgba_swatch_color(_bg: HighlightRgba, fg: HighlightRgb) -> Hsla {
+    rgb_bytes(fg.r, fg.g, fg.b)
 }
 
 #[cfg(test)]
@@ -2376,5 +3123,99 @@ mod tests {
         let log = std::fs::read_to_string(&rec_path).expect("read log");
         assert!(log.contains("Password: "));
         assert!(log.contains("RESUMED"));
+    }
+
+    #[test]
+    fn autocomplete_popup_placement_never_overlaps_cursor_row() {
+        let cell_w = 8.0_f32;
+        let cell_h = 20.0_f32;
+        let container_w = 800.0_f32;
+        let container_h = 400.0_f32;
+
+        // Cursor near top (row 2): popup opens BELOW cursor bottom.
+        let top_cursor = compute_autocomplete_popup_placement(
+            container_w,
+            container_h,
+            0.0,
+            2,
+            10,
+            cell_w,
+            cell_h,
+            460.0,
+            180.0,
+        );
+        match top_cursor {
+            AutocompletePopupPlacement::Below {
+                left,
+                top,
+                max_height,
+            } => {
+                let cursor_bottom = TERMINAL_PADDING + 3.0 * cell_h;
+                assert!(
+                    top >= cursor_bottom,
+                    "popup top {top} must be below cursor bottom {cursor_bottom}"
+                );
+                assert!(max_height >= 120.0);
+                assert!(left >= TERMINAL_PADDING);
+            }
+            AutocompletePopupPlacement::Above { .. } => panic!("expected Below for top cursor"),
+        }
+
+        // Cursor near bottom (row 17): popup opens ABOVE cursor top using bottom anchor.
+        let bottom_cursor = compute_autocomplete_popup_placement(
+            container_w,
+            container_h,
+            46.0,
+            17,
+            5,
+            cell_w,
+            cell_h,
+            460.0,
+            180.0,
+        );
+        match bottom_cursor {
+            AutocompletePopupPlacement::Above {
+                left,
+                bottom,
+                max_height,
+            } => {
+                let cursor_top = TERMINAL_PADDING + 17.0 * cell_h;
+                let popup_bottom_y = container_h - bottom;
+                assert!(
+                    popup_bottom_y <= cursor_top - 4.0,
+                    "popup bottom edge {popup_bottom_y} must stay strictly above cursor top {cursor_top}"
+                );
+                assert!(max_height <= 240.0);
+                assert!(left >= TERMINAL_PADDING + 46.0);
+            }
+            AutocompletePopupPlacement::Below { .. } => {
+                panic!("expected Above for bottom cursor")
+            }
+        }
+    }
+
+    #[test]
+    fn line_number_gutter_and_formatting_handle_history_alt_screen_and_folds() {
+        assert_eq!(compute_line_number_gutter_width(false, 500, 24, 8.0), 0.0);
+        assert!(compute_line_number_gutter_width(true, 0, 24, 8.0) >= 4.0 * 8.0 + 14.0);
+        assert!(
+            compute_line_number_gutter_width(true, 12_000, 40, 8.0)
+                > compute_line_number_gutter_width(true, 10, 24, 8.0)
+        );
+
+        let engine = TerminalEngine::new(TerminalConfig::new(TerminalSize::new(40, 4)));
+        engine.feed_bytes(b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n");
+        let snap = engine.snapshot();
+        assert_eq!(snap.history_size, 2);
+        // Primary screen row 0 has grid line 0 -> absolute line history_size + 1 = 3
+        assert_eq!(format_viewport_line_number(&snap, 0), "3");
+        assert_eq!(format_viewport_line_number(&snap, 1), "4");
+
+        // Alt-screen uses 1-based viewport row numbers regardless of history.
+        engine.feed_bytes(b"\x1b[?1049h");
+        let alt_snap = engine.snapshot();
+        assert!(alt_snap.is_alt_screen());
+        assert_eq!(format_viewport_line_number(&alt_snap, 0), "1");
+        assert_eq!(format_viewport_line_number(&alt_snap, 3), "4");
     }
 }

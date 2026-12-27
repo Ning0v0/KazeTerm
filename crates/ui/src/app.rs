@@ -75,7 +75,7 @@ pub fn open_main_window(cx: &mut App) {
 
 /// Launch the GPUI desktop event loop and open the centered frameless HiDPI window.
 pub fn run_desktop_app() {
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
             open_main_window(cx);
